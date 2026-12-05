@@ -50,14 +50,13 @@ def secret(nom, defaut=""):
     except Exception:
         return defaut
 
-
 os.environ["GROQ_API_KEY"] = secret("GROQ_API_KEY")
 os.environ["GEMINI_API_KEY"] = secret("GEMINI_API_KEY")
 os.environ["OPENROUTER_API_KEY"] = secret("OPENROUTER_API_KEY")
 def _nettoyer_secret(valeur):
     return str(valeur).strip().strip("\"'").strip()
 
-
+CHARIOW_API_KEY = _nettoyer_secret(secret("CHARIOW_API_KEY"))
 TELEGRAM_TOKEN = _nettoyer_secret(secret("TELEGRAM_BOT_TOKEN"))
 TELEGRAM_CHAT_ID = _nettoyer_secret(secret("TELEGRAM_CHAT_ID"))
 
