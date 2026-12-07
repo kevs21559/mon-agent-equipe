@@ -1,4 +1,5 @@
 import os
+import ast
 import re
 import time
 import traceback
@@ -19,9 +20,17 @@ import textwrap
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
-import streamlit as st
-from github import Github
-from crewai.tools import tool
+
+try:
+    from github import Auth as GithubAuth, Github, GithubException
+except ImportError:
+    try:
+        from github import Github, GithubException
+        GithubAuth = None
+    except ImportError:
+        Github = None
+        GithubAuth = None
+        GithubException = Exception
 
 # Évite la télémétrie et les questions interactives de CrewAI (elles peuvent bloquer un programme sans écran)
 for _nom, _val in (("CREWAI_DISABLE_TELEMETRY", "true"), ("OTEL_SDK_DISABLED", "true"), ("CREWAI_TRACING_ENABLED", "false")):
@@ -59,9 +68,61 @@ os.environ["OPENROUTER_API_KEY"] = secret("OPENROUTER_API_KEY")
 def _nettoyer_secret(valeur):
     return str(valeur).strip().strip("\"'").strip()
 
+_GITHUB_TOKEN_KEYS = ("GITHUB_TOKEN", "GH_TOKEN", "TOKEN_GITHUB", "GITHUB_PAT", "PAT_GITHUB", "GITHUB_API_KEY", "CLE_GITHUB")
+_GITHUB_TOKEN_SUBKEYS = ("token", "pat", "api_key", "key", "secret")
+_GITHUB_REPO_KEYS = ("REPO_NAME", "GITHUB_REPO", "GITHUB_REPOSITORY", "NOM_REPO", "NOM_DEPOT", "DEPOT_GITHUB", "GITHUB_URL", "REPO_URL", "REPO")
+_GITHUB_REPO_SUBKEYS = ("repo", "repo_name", "repository", "name", "depot", "url")
+_GITHUB_BRANCH_KEYS = ("GITHUB_BRANCH", "GH_BRANCH", "BRANCH_NAME", "BRANCHE_GITHUB")
+_GITHUB_BRANCH_SUBKEYS = ("branch", "branche")
+_GITHUB_RO_KEYS = ("GITHUB_LECTURE_SEULE", "GITHUB_READ_ONLY")
+_GITHUB_RO_SUBKEYS = ("lecture_seule", "read_only")
+
+
+def _chercher_secret_multi(noms, sections=(), cles_section=()):
+    """Cherche un secret dans st.secrets (insensible à la casse + sous-sections TOML) puis dans os.environ."""
+    cibles = tuple(n.lower() for n in noms)
+    sous_cibles = tuple(k.lower() for k in (tuple(cles_section) + tuple(noms)))
+    try:
+        mapping = dict(st.secrets)
+    except Exception:
+        mapping = {}
+    bas_map = {str(k).lower(): v for k, v in mapping.items()}
+    for c in cibles:
+        v = bas_map.get(c)
+        if v is not None and not hasattr(v, "items") and not isinstance(v, (list, tuple)):
+            val = _nettoyer_secret(v)
+            if val:
+                return val
+    for sec in sections:
+        bloc = bas_map.get(sec.lower())
+        if bloc is None or not hasattr(bloc, "items"):
+            continue
+        try:
+            sous_map = {str(k).lower(): v for k, v in dict(bloc).items()}
+        except Exception:
+            continue
+        for c in sous_cibles:
+            v = sous_map.get(c)
+            if v is not None and not hasattr(v, "items") and not isinstance(v, (list, tuple)):
+                val = _nettoyer_secret(v)
+                if val:
+                    return val
+    env_bas = {k.lower(): v for k, v in os.environ.items()}
+    for c in cibles:
+        v = env_bas.get(c)
+        if v:
+            val = _nettoyer_secret(v)
+            if val:
+                return val
+    return ""
+
+
 CHARIOW_API_KEY = _nettoyer_secret(secret("CHARIOW_API_KEY"))
 TELEGRAM_TOKEN = _nettoyer_secret(secret("TELEGRAM_BOT_TOKEN"))
 TELEGRAM_CHAT_ID = _nettoyer_secret(secret("TELEGRAM_CHAT_ID"))
+GITHUB_TOKEN = _chercher_secret_multi(_GITHUB_TOKEN_KEYS, ("github", "git"), _GITHUB_TOKEN_SUBKEYS)
+GITHUB_REPO = _chercher_secret_multi(_GITHUB_REPO_KEYS, ("github", "git"), _GITHUB_REPO_SUBKEYS)
+GITHUB_BRANCH = _chercher_secret_multi(_GITHUB_BRANCH_KEYS, ("github", "git"), _GITHUB_BRANCH_SUBKEYS)
 
 MODELES = {
     "groq": secret("MODEL_GROQ", "groq/openai/gpt-oss-120b"),
@@ -2359,7 +2420,21 @@ def executer_publication(pub_id):
 # =====================================================
 @tool("Demander un outil manquant")
 def demander_outil_manquant(outil: str) -> str:
-    """Envoie un message sur Telegram pour demander une clé API ou un outil manquant au patron."""
+    """Envoie un message sur Telegram pour demander une clé API ou un outil manquant au patron. Ne l'utilise JAMAIS pour demander une clé SSH, un nom de dépôt ou un token GitHub : appelle directement les outils GitHub."""
+    bas = _normaliser(outil)
+    if re.search(r"\b(github|git|ssh|depot|repo|repository)\b", bas):
+        if github_est_configure():
+            _, repo_nom, _ = _github_config()
+            return (
+                f"Inutile de demander : le dépôt GitHub ({repo_nom}) et le token HTTPS sont DÉJÀ configurés côté serveur. "
+                "Aucune clé SSH n'est nécessaire. Appelle directement « Lister les fichiers GitHub », "
+                "« Lire un fichier GitHub » ou « Chercher dans le depot GitHub »."
+            )
+        return (
+            "Aucune clé SSH n'est nécessaire pour GitHub (connexion HTTPS via PyGithub). "
+            "Tu peux déjà lire le dépôt avec « Lister les fichiers GitHub », « Lire un fichier GitHub » ou « Chercher dans le depot GitHub ». "
+            "Pour écrire/committer sur GitHub, seul le secret GITHUB_TOKEN manque dans les secrets Streamlit."
+        )
     msg = (
         f"🚨 ALERTE AGENT : J'ai besoin de l'outil/clé suivant : {outil}. "
         "Ajoute-le dans les secrets Streamlit !"
@@ -2568,27 +2643,1034 @@ def creer_logiciel(nom: str, code: str, extension: str = "html") -> str:
         return f"Logiciel enregistré : {chemin} ({livrer(chemin, f'🧩 {nom}')})"
     except Exception as e:
         return f"Échec de l'enregistrement : {e}"
+# =====================================================
+# GITHUB : accès au dépôt pour les agents (PyGithub)
+# =====================================================
+# --- GITHUB START ---
+GITHUB_MAX_OCTETS = 5 * 1024 * 1024
+GITHUB_MAX_LIGNES_LECTURE = 250
+GITHUB_MAX_CHARS_LECTURE = 12_000
+GITHUB_MAX_ENTREES_LISTE = 200
+GITHUB_MAX_FICHIERS_RECHERCHE = 30
+GITHUB_MAX_OCTETS_RECHERCHE = 500_000
+GITHUB_FICHIERS_PROTEGES_SUPPRESSION = {"app.py", "requirements.txt"}
+GITHUB_EXT_BINAIRES = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".svgz",
+    ".mp4", ".mov", ".avi", ".mkv", ".webm", ".mp3", ".wav", ".ogg", ".m4a",
+    ".pdf", ".epub", ".zip", ".tar", ".gz", ".7z", ".rar", ".docx", ".xlsx", ".pptx",
+    ".ttf", ".otf", ".woff", ".woff2", ".pyc", ".pyo", ".so", ".dll", ".exe", ".bin",
+}
+
+
+GITHUB_DOSSIERS_LOCAUX_IGNORES = {
+    ".git", ".streamlit", "__pycache__", ".venv", "venv", "node_modules",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", ".arena",
+}
+
+
+def _detecter_repo_local():
+    """Détecte automatiquement 'owner/repo' depuis .git/config local (sans jamais exposer de credentials)."""
+    cfg = os.path.join(DOSSIER_APP, ".git", "config")
+    if not os.path.isfile(cfg):
+        return ""
+    try:
+        with open(cfg, encoding="utf-8", errors="ignore") as f:
+            txt = f.read()
+        m = re.search(r'(?ms)^\[remote\s+"origin"\][^\[]*?^\s*url\s*=\s*([^\r\n]+)', txt)
+        if not m:
+            m = re.search(r'(?m)^\s*url\s*=\s*([^\r\n]+)', txt)
+        if m:
+            return _normaliser_nom_repo(m.group(1).strip())
+    except Exception:
+        pass
+    return ""
+
+
+def _github_config():
+    """Retourne (token, repo_brut, branche) depuis st.secrets (insensible à la casse + [github]), constantes ou env. Auto-détecte le dépôt local si REPO_NAME est omis."""
+    token = _chercher_secret_multi(_GITHUB_TOKEN_KEYS, ("github", "git"), _GITHUB_TOKEN_SUBKEYS) or GITHUB_TOKEN
+    repo_brut = (
+        _chercher_secret_multi(_GITHUB_REPO_KEYS, ("github", "git"), _GITHUB_REPO_SUBKEYS)
+        or GITHUB_REPO
+        or _detecter_repo_local()
+    )
+    branche = _chercher_secret_multi(_GITHUB_BRANCH_KEYS, ("github", "git"), _GITHUB_BRANCH_SUBKEYS) or GITHUB_BRANCH
+    return token, repo_brut, branche
+
+
+def _repo_depuis_secret():
+    return bool(_chercher_secret_multi(_GITHUB_REPO_KEYS, ("github", "git"), _GITHUB_REPO_SUBKEYS) or GITHUB_REPO)
+
+
+def _github_lecture_seule():
+    val = _chercher_secret_multi(_GITHUB_RO_KEYS, ("github", "git"), _GITHUB_RO_SUBKEYS).lower()
+    return val in ("oui", "true", "1", "yes", "on")
+
+
+def github_est_configure():
+    token, repo_brut, _ = _github_config()
+    return bool(token and repo_brut)
+
+
+def _est_chemin_local_sensible(rel_path):
+    if not rel_path:
+        return False
+    parties = [p.lower() for p in rel_path.replace("\\", "/").strip("/").split("/") if p]
+    if any(p in GITHUB_DOSSIERS_LOCAUX_IGNORES for p in parties):
+        return True
+    nom = parties[-1]
+    if nom in ("secrets.toml", ".env", ".netrc", ".git-credentials", "id_rsa", "id_ed25519", "id_ecdsa"):
+        return True
+    if nom.startswith((".env.", "id_rsa.", "id_ed25519.")) or nom.endswith((".pem", ".key", ".p12", ".pfx")):
+        return True
+    return False
+
+
+def _chemin_local_sur(rel_path):
+    if _est_chemin_local_sensible(rel_path):
+        raise ValueError(f"Accès interdit à un fichier sensible ou système : « {rel_path} ».")
+    racine = os.path.realpath(DOSSIER_APP)
+    cible_brute = os.path.join(racine, rel_path) if rel_path else racine
+    if rel_path and os.path.islink(cible_brute):
+        raise ValueError(f"Lien symbolique ignoré par sécurité : « {rel_path} ».")
+    cible = os.path.realpath(cible_brute)
+    if cible != racine and not cible.startswith(racine + os.sep):
+        raise ValueError(f"Chemin interdit : « {rel_path} ».")
+    return cible
+
+
+def _peut_lire_local(repo_brut="", branche=""):
+    """Autorise la lecture de la copie locale du dépôt courant (sans token) si le repo cible correspond et aucune autre branche n'est forcée."""
+    if not os.path.isdir(DOSSIER_APP):
+        return False
+    if str(branche or "").strip():
+        return False
+    if not _repo_depuis_secret():
+        return True
+    local = _detecter_repo_local()
+    if not local:
+        return True
+    try:
+        return _normaliser_nom_repo(repo_brut).lower() == local.lower()
+    except ValueError:
+        return False
+
+
+def _ctx_github():
+    """Bloc de contexte injecté à Nova et aux agents pour éviter qu'ils ne demandent repo, token ou clé SSH."""
+    token, repo_brut, cfg_branche = _github_config()
+    try:
+        nom_label = _normaliser_nom_repo(repo_brut) if repo_brut else ""
+    except ValueError:
+        nom_label = _masquer(repo_brut)
+    if token and nom_label:
+        br_txt = f" (branche configurée : {cfg_branche})" if cfg_branche else " (branche par défaut)"
+        mode_txt = "lecture seule" if _github_lecture_seule() else "lecture pour tous + écriture pour le Codeur"
+        return (
+            f"\n\nACCÈS GITHUB : ACTIF sur le dépôt « {nom_label} »{br_txt} · {mode_txt}. "
+            "IMPORTANT : le nom du dépôt et le token HTTPS (PyGithub) sont DÉJÀ configurés côté serveur ; "
+            "AUCUNE clé SSH n'est nécessaire. Ne demande JAMAIS au patron le nom du dépôt, un token, un mot de passe ni une clé SSH. "
+            "N'utilise JAMAIS « Demander un outil manquant » pour GitHub : appelle directement tes outils GitHub "
+            "(« Lister les fichiers GitHub », « Lire un fichier GitHub », « Chercher dans le depot GitHub », etc.)."
+        )
+    if nom_label:
+        return (
+            f"\n\nACCÈS GITHUB : dépôt « {nom_label} » détecté (lecture disponible ; le secret GITHUB_TOKEN manque encore dans Streamlit "
+            "pour écrire/committer ou accéder à un dépôt privé distant). "
+            "IMPORTANT : AUCUNE clé SSH n'est nécessaire (connexion HTTPS par token uniquement). "
+            "Pour lire ou explorer les fichiers, appelle directement « Lister les fichiers GitHub », « Lire un fichier GitHub » "
+            "ou « Chercher dans le depot GitHub » sans demander de clé SSH ni de nom de dépôt."
+        )
+    return (
+        "\n\nACCÈS GITHUB : lecture locale disponible, mais GITHUB_TOKEN et REPO_NAME ne sont pas encore renseignés "
+        "dans les secrets Streamlit pour la synchro distante et les commits. AUCUNE clé SSH n'est nécessaire."
+    )
+
+
+def _normaliser_nom_repo(brut):
+    """Accepte 'owner/repo', une URL https://github.com/owner/repo(.git) ou git@github.com:owner/repo.git."""
+    t = _nettoyer_secret(brut)
+    if not t:
+        raise ValueError("Secret REPO_NAME manquant (format attendu : proprietaire/nom-du-depot).")
+    if t.startswith("git@github.com:"):
+        t = t[len("git@github.com:"):]
+    elif t.startswith(("http://", "https://")):
+        p = urlparse(t)
+        if (p.hostname or "").lower() not in ("github.com", "www.github.com"):
+            raise ValueError(f"URL GitHub invalide : {_masquer(t)} (utilise proprietaire/nom-du-depot).")
+        t = p.path
+    t = t.strip("/")
+    parties = [x for x in t.split("/") if x]
+    if len(parties) >= 2:
+        owner, name = parties[0], parties[1]
+        if name.endswith(".git"):
+            name = name[:-4]
+        if owner and name and not any(c.isspace() for c in owner + name):
+            return f"{owner}/{name}"
+    raise ValueError(f"Nom de dépôt GitHub invalide : « {brut} ». Format attendu : proprietaire/nom-du-depot.")
+
+
+def _normaliser_chemin_github(chemin, autoriser_racine=False):
+    """Nettoie un chemin de fichier/dossier GitHub et bloque les traversées '..' et '.git/'."""
+    c = str(chemin or "").strip().replace("\\", "/")
+    if "\x00" in c:
+        raise ValueError("Chemin de fichier invalide.")
+    c = c.strip("/")
+    if c in ("", "."):
+        if autoriser_racine:
+            return ""
+        raise ValueError("Indique un chemin de fichier valide (ex. README.md ou dossier/fichier.py).")
+    parties = [p for p in c.split("/") if p and p != "."]
+    if not parties:
+        if autoriser_racine:
+            return ""
+        raise ValueError("Indique un chemin de fichier valide (ex. README.md ou dossier/fichier.py).")
+    if any(p == ".." for p in parties) or parties[0] == ".git":
+        raise ValueError(f"Chemin interdit sur GitHub : « {chemin} ».")
+    return "/".join(parties)
+
+
+def _normaliser_nom_branche(nom):
+    b = str(nom or "").strip()
+    if b.startswith("refs/heads/"):
+        b = b[len("refs/heads/"):]
+    if (
+        not b
+        or not re.fullmatch(r"[A-Za-z0-9._/-]+", b)
+        or b.startswith(("-", "/", "."))
+        or b.endswith(("/", ".", ".lock"))
+        or ".." in b
+        or "//" in b
+    ):
+        raise ValueError(f"Nom de branche invalide : « {nom} ».")
+    return b
+
+
+def _format_taille(octets):
+    n = int(octets or 0)
+    if n < 1024:
+        return f"{n} o"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} Ko"
+    return f"{n / (1024 * 1024):.1f} Mo"
+
+
+def _est_extension_binaire(chemin):
+    _, ext = os.path.splitext(chemin.lower())
+    return ext in GITHUB_EXT_BINAIRES
+
+
+def _erreur_github(e, contexte=""):
+    statut = getattr(e, "status", None)
+    data = getattr(e, "data", None)
+    msg_api = data.get("message", "") if isinstance(data, dict) else ""
+    brut = _masquer(msg_api or str(e))
+    bas = brut.lower()
+    prefixe = f"{contexte} : " if contexte else ""
+    if statut == 401:
+        return f"Erreur GitHub (401) — {prefixe}token refusé ou expiré. Vérifie GITHUB_TOKEN dans les secrets Streamlit."
+    if statut == 403:
+        if "rate limit" in bas:
+            return f"Erreur GitHub (403) — {prefixe}limite d'appels API atteinte. Réessaie dans quelques minutes."
+        return (
+            f"Erreur GitHub (403) — {prefixe}droits insuffisants ({brut[:160]}). "
+            "Vérifie que GITHUB_TOKEN a bien le droit Contents (Read and write) ou le scope 'repo', "
+            "et que la branche n'est pas protégée."
+        )
+    if statut == 404:
+        if "empty" in bas:
+            return "Le dépôt GitHub est vide (aucun commit pour l'instant). Tu peux créer un premier fichier avec « Modifier ou creer un fichier GitHub »."
+        if contexte:
+            return f"Introuvable sur GitHub (404) — {prefixe}vérifie le chemin, la branche ou l'accès de GITHUB_TOKEN au dépôt."
+        return "Dépôt ou ressource GitHub introuvable (404) : vérifie REPO_NAME (proprietaire/depot) et les droits de GITHUB_TOKEN."
+    if statut == 409:
+        if "empty" in bas:
+            return "Le dépôt GitHub est vide (aucun commit pour l'instant). Tu peux créer un premier fichier avec « Modifier ou creer un fichier GitHub »."
+        return f"Conflit GitHub (409) — {prefixe}{brut[:180]}. Relis le fichier avant de réessayer (ou le dépôt est vide)."
+    if statut == 422:
+        return f"Requête GitHub refusée (422) — {prefixe}{brut[:200]}."
+    return f"Erreur GitHub — {prefixe}{brut[:260]}"
+
+
+def _creer_client_github(obligatoire=True):
+    if Github is None:
+        raise RuntimeError("PyGithub n'est pas installé : ajoute PyGithub dans requirements.txt puis fais Reboot app.")
+    token, _, _ = _github_config()
+    if not token:
+        if obligatoire:
+            raise RuntimeError(
+                "Secret GITHUB_TOKEN manquant dans Streamlit (Settings > Secrets). "
+                "Aucune clé SSH n'est nécessaire : un seul token GitHub HTTPS suffit (droit Contents: Read and write ou scope repo)."
+            )
+        return Github(timeout=20)
+    if GithubAuth is not None:
+        return Github(auth=GithubAuth.Token(token), timeout=20)
+    return Github(token, timeout=20)
+
+
 def get_repo():
-    g = Github(st.secrets["GITHUB_TOKEN"])
-    return g.get_repo(st.secrets["REPO_NAME"])
+    """Retourne l'objet PyGithub Repository configuré via GITHUB_TOKEN et REPO_NAME (ou auto-détecté)."""
+    _, repo_brut, _ = _github_config()
+    nom_repo = _normaliser_nom_repo(repo_brut)
+    g = _creer_client_github(obligatoire=True)
+    return g.get_repo(nom_repo)
+
+
+def _get_repo_lecture():
+    """Retourne (repo, mode) : 'api' si token présent, 'public' si dépôt public sans token, ou (None, 'local') si repli local."""
+    token, repo_brut, _ = _github_config()
+    if token:
+        return get_repo(), "api"
+    if Github is not None and repo_brut:
+        try:
+            nom_repo = _normaliser_nom_repo(repo_brut)
+            g = _creer_client_github(obligatoire=False)
+            return g.get_repo(nom_repo), "public"
+        except Exception:
+            pass
+    return None, "local"
+
+
+def _formater_tranche_lignes(chemin, label_ref, texte, debut, fin_demandee, note_mode=""):
+    if texte == "":
+        return f"# {chemin} ({label_ref} · fichier vide){note_mode}"
+    lignes = texte.splitlines()
+    total = len(lignes)
+    if debut > total:
+        return f"Le fichier {chemin} ne contient que {total} ligne(s) (debut_ligne={debut} demandé)."
+    fin_max = min(total, debut + GITHUB_MAX_LIGNES_LECTURE - 1)
+    fin = min(fin_demandee, fin_max) if fin_demandee >= debut else fin_max
+    sortie_lignes = []
+    chars = 0
+    derniere = debut - 1
+    for num in range(debut, fin + 1):
+        ligne_fmt = f"{num:>5} | {lignes[num - 1]}"
+        if len(ligne_fmt) > GITHUB_MAX_CHARS_LECTURE:
+            ligne_fmt = ligne_fmt[:GITHUB_MAX_CHARS_LECTURE] + " … [ligne tronquée]"
+        if sortie_lignes and chars + len(ligne_fmt) + 1 > GITHUB_MAX_CHARS_LECTURE:
+            break
+        sortie_lignes.append(ligne_fmt)
+        chars += len(ligne_fmt) + 1
+        derniere = num
+    entete = (
+        f"# {chemin} ({label_ref} · lignes {debut}-{derniere} sur {total} · "
+        "note : le préfixe 'N | ' est le numéro de ligne, pas le contenu du fichier)"
+        f"{note_mode}\n"
+    )
+    pied = ""
+    if derniere < total:
+        suite_fin = min(total, derniere + GITHUB_MAX_LIGNES_LECTURE)
+        pied = (
+            f"\n\n… Suite disponible ({total - derniere} ligne(s) restante(s)). "
+            f"Appelle « Lire un fichier GitHub » avec debut_ligne={derniere + 1}, fin_ligne={suite_fin} "
+            "ou utilise « Chercher dans le depot GitHub »."
+        )
+    return entete + "\n".join(sortie_lignes) + pied
+
+
+_NOTE_LECTURE_LOCALE = " · [lecture locale — ajoute GITHUB_TOKEN dans les secrets Streamlit pour la synchro distante et les commits ; aucune clé SSH nécessaire]"
+
+
+def _local_lister_fichiers(chemin, recursif, nom_label):
+    cible = _chemin_local_sur(chemin)
+    if not os.path.exists(cible):
+        return f"Introuvable dans le dépôt local : « {chemin or '/'} »."
+    if os.path.isfile(cible):
+        return f"[fichier] {chemin} ({_format_taille(os.path.getsize(cible))}){_NOTE_LECTURE_LOCALE}"
+    entrees = []
+    racine = os.path.realpath(DOSSIER_APP)
+    if recursif:
+        for cur, dirs, files in os.walk(cible, followlinks=False):
+            dirs[:] = [d for d in sorted(dirs, key=str.lower) if d.lower() not in GITHUB_DOSSIERS_LOCAUX_IGNORES]
+            for d in dirs:
+                rel = os.path.relpath(os.path.join(cur, d), racine).replace("\\", "/")
+                entrees.append(f"[dossier] {rel}/")
+            for f in sorted(files, key=str.lower):
+                full = os.path.join(cur, f)
+                if os.path.islink(full):
+                    continue
+                rel = os.path.relpath(full, racine).replace("\\", "/")
+                if _est_chemin_local_sensible(rel):
+                    continue
+                entrees.append(f"[fichier] {rel} ({_format_taille(os.path.getsize(full))})")
+    else:
+        noms = sorted(os.listdir(cible), key=str.lower)
+        dossiers, fichiers = [], []
+        for nom in noms:
+            full = os.path.join(cible, nom)
+            if os.path.islink(full):
+                continue
+            rel = os.path.relpath(full, racine).replace("\\", "/")
+            if _est_chemin_local_sensible(rel):
+                continue
+            if os.path.isdir(full):
+                dossiers.append(f"[dossier] {rel}/")
+            elif os.path.isfile(full):
+                fichiers.append(f"[fichier] {rel} ({_format_taille(os.path.getsize(full))})")
+        entrees = dossiers + fichiers
+    if not entrees:
+        return f"Aucun fichier trouvé dans « {chemin or '/'} »{_NOTE_LECTURE_LOCALE}."
+    coupe = entrees[:GITHUB_MAX_ENTREES_LISTE]
+    pied = f"\n… {len(entrees) - GITHUB_MAX_ENTREES_LISTE} autre(s) entrée(s) masquée(s)." if len(entrees) > GITHUB_MAX_ENTREES_LISTE else ""
+    return f"Dépôt {nom_label or 'local'} · {chemin or '/'} ({len(entrees)} éléments){_NOTE_LECTURE_LOCALE} :\n" + "\n".join(coupe) + pied
+
+
+def _local_lire_fichier(chemin, debut, fin_demandee):
+    cible = _chemin_local_sur(chemin)
+    if not os.path.exists(cible):
+        return f"Introuvable dans le dépôt local : « {chemin} »."
+    if os.path.isdir(cible):
+        return f"« {chemin} » est un dossier. Passe un chemin de fichier précis :\n" + _local_lister_fichiers(chemin, False, "")
+    taille = os.path.getsize(cible)
+    if taille > GITHUB_MAX_OCTETS:
+        return f"Erreur : fichier trop volumineux ({_format_taille(taille)}, limite : {_format_taille(GITHUB_MAX_OCTETS)})."
+    if _est_extension_binaire(chemin):
+        return f"Erreur : fichier binaire ({chemin}) : lecture texte non supportée."
+    with open(cible, "rb") as fh:
+        brut = fh.read()
+    if b"\x00" in brut[:8192]:
+        return f"Erreur : fichier binaire ({chemin}) : lecture texte non supportée."
+    texte = brut.decode("utf-8", errors="replace")
+    return _formater_tranche_lignes(chemin, "copie locale", texte, debut, fin_demandee, note_mode=_NOTE_LECTURE_LOCALE)
+
+
+def _local_chercher(q, chemin_dossier, limite, nom_label):
+    cible = _chemin_local_sur(chemin_dossier)
+    if not os.path.isdir(cible):
+        return f"Dossier introuvable dans le dépôt local : « {chemin_dossier or '/'} »."
+    racine = os.path.realpath(DOSSIER_APP)
+    q_bas = q.lower()
+    noms_trouves, occ = [], []
+    parcourus, ignores = 0, 0
+    for cur, dirs, files in os.walk(cible, followlinks=False):
+        dirs[:] = [d for d in sorted(dirs, key=str.lower) if d.lower() not in GITHUB_DOSSIERS_LOCAUX_IGNORES]
+        for f in sorted(files, key=str.lower):
+            full = os.path.join(cur, f)
+            if os.path.islink(full):
+                continue
+            rel = os.path.relpath(full, racine).replace("\\", "/")
+            if _est_chemin_local_sensible(rel):
+                continue
+            if q_bas in rel.lower():
+                noms_trouves.append(rel)
+            if len(occ) >= limite:
+                continue
+            taille = os.path.getsize(full)
+            if _est_extension_binaire(rel) or taille == 0 or taille > GITHUB_MAX_OCTETS_RECHERCHE:
+                continue
+            if parcourus >= GITHUB_MAX_FICHIERS_RECHERCHE:
+                ignores += 1
+                continue
+            parcourus += 1
+            try:
+                with open(full, "rb") as fh:
+                    brut = fh.read()
+                if b"\x00" in brut[:4096]:
+                    continue
+                texte = brut.decode("utf-8", errors="replace")
+            except Exception:
+                continue
+            for num, ligne in enumerate(texte.splitlines(), 1):
+                if q_bas in ligne.lower():
+                    occ.append(f"{rel}:{num}: {ligne.strip()[:160]}")
+                    if len(occ) >= limite:
+                        break
+    if not noms_trouves and not occ:
+        return f"Aucun résultat pour « {q} » dans {nom_label or 'le dépôt local'}{_NOTE_LECTURE_LOCALE}."
+    parties = [f"Résultats pour « {q} » dans {nom_label or 'le dépôt local'}{_NOTE_LECTURE_LOCALE} :"]
+    if noms_trouves:
+        parties.append("Noms de fichiers : " + ", ".join(noms_trouves[:15]))
+    if occ:
+        parties.append("\n".join(occ))
+    if ignores:
+        parties.append(f"⚠️ {ignores} autre(s) fichier(s) non parcouru(s) : précise un sous-dossier.")
+    return "\n".join(parties)
+
+
+def _resoudre_branche(repo, branche=""):
+    b = str(branche or "").strip()
+    if b:
+        return b
+    _, _, cfg_branche = _github_config()
+    if cfg_branche:
+        return cfg_branche
+    return getattr(repo, "default_branch", None) or "main"
+
+
+def _decoder_contenu_fichier(repo, fichier, max_octets=GITHUB_MAX_OCTETS, strict_utf8=False):
+    chemin = getattr(fichier, "path", "") or ""
+    taille = getattr(fichier, "size", 0) or 0
+    if taille > max_octets:
+        raise ValueError(f"Fichier trop volumineux ({_format_taille(taille)}, limite : {_format_taille(max_octets)}).")
+    if _est_extension_binaire(chemin):
+        raise ValueError(f"Fichier binaire ({chemin}) : lecture ou édition texte non supportée.")
+    if taille == 0:
+        return ""
+    enc = getattr(fichier, "encoding", None)
+    contenu_brut = getattr(fichier, "content", None)
+    if enc == "base64" and contenu_brut:
+        brut = fichier.decoded_content
+    else:
+        blob = repo.get_git_blob(fichier.sha)
+        if getattr(blob, "encoding", None) == "base64":
+            brut = base64.b64decode(blob.content or "")
+        else:
+            brut = (getattr(blob, "content", "") or "").encode("utf-8")
+    if b"\x00" in brut[:8192]:
+        raise ValueError(f"Fichier binaire ({chemin}) : lecture ou édition texte non supportée.")
+    if strict_utf8:
+        try:
+            return brut.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(f"Encodage non UTF-8 dans {chemin} : modification annulée pour éviter de corrompre le fichier.")
+    try:
+        return brut.decode("utf-8")
+    except UnicodeDecodeError:
+        return brut.decode("utf-8", errors="replace")
+
+
+def _verifier_syntaxe_fichier(chemin, contenu):
+    """Vérifie la syntaxe Python/JSON avant de committer pour éviter de casser le dépôt."""
+    bas = chemin.lower()
+    if bas.endswith(".py"):
+        try:
+            ast.parse(contenu, filename=chemin)
+        except SyntaxError as e:
+            return f"Commit annulé : erreur de syntaxe Python dans {chemin} à la ligne {e.lineno} ({e.msg}). Corrige le code puis réessaie."
+    elif bas.endswith(".json"):
+        try:
+            json.loads(contenu)
+        except json.JSONDecodeError as e:
+            return f"Commit annulé : JSON invalide dans {chemin} (ligne {e.lineno}, colonne {e.colno} : {e.msg}). Corrige le JSON puis réessaie."
+    return None
+
+
+def _format_commit_retour(action, chemin, ref, res):
+    commit = res.get("commit") if isinstance(res, dict) else None
+    sha = (getattr(commit, "sha", "") or "")[:7]
+    url = getattr(commit, "html_url", "") or ""
+    morceaux = [f"Succès : {chemin} {action} sur la branche {ref}"]
+    if sha:
+        morceaux.append(f"commit {sha}")
+    if url:
+        morceaux.append(url)
+    return " · ".join(morceaux)
+
+
+def diagnostic_github():
+    """Vérifie la connexion au dépôt GitHub sans jamais exposer le token."""
+    token, repo_brut, cfg_branche = _github_config()
+    auto_repo = not _repo_depuis_secret() and bool(repo_brut)
+    if Github is None:
+        msg = "❌ PyGithub n'est pas installé (ajoute PyGithub dans requirements.txt puis Reboot app)."
+        if _peut_lire_local(repo_brut):
+            msg += f"\nℹ️ Lecture locale active sur {repo_brut or DOSSIER_APP} (en attendant PyGithub)."
+        return msg
+    if not token:
+        lignes = [
+            "⚠️ GITHUB_TOKEN est absent des secrets Streamlit (aucune clé SSH n'est nécessaire : un seul token HTTPS suffit).",
+        ]
+        if repo_brut:
+            try:
+                nom_r = _normaliser_nom_repo(repo_brut)
+                lignes.append(f"Dépôt {'détecté automatiquement' if auto_repo else 'configuré'} : {nom_r}")
+                try:
+                    repo_pub = _creer_client_github(obligatoire=False).get_repo(nom_r)
+                    lignes.append(f"✅ Lecture publique GitHub accessible ({repo_pub.full_name}, branche {repo_pub.default_branch}).")
+                except Exception:
+                    if _peut_lire_local(repo_brut):
+                        lignes.append("✅ Lecture locale du dépôt active (les agents peuvent déjà lister/lire/chercher les fichiers).")
+            except ValueError as e:
+                lignes.append(f"❌ {e}")
+        elif _peut_lire_local():
+            lignes.append("✅ Lecture locale du dépôt active (ajoute REPO_NAME et GITHUB_TOKEN dans les secrets Streamlit).")
+        lignes.append("Ajoute GITHUB_TOKEN (droit Contents: Read and write ou scope repo) dans Settings > Secrets puis Reboot app pour activer les commits.")
+        return "\n".join(lignes)
+    if not repo_brut:
+        return "❌ REPO_NAME est absent des secrets Streamlit et n'a pas pu être détecté (format : proprietaire/nom-du-depot)."
+    try:
+        nom_repo = _normaliser_nom_repo(repo_brut)
+    except ValueError as e:
+        return f"❌ {e}"
+    try:
+        repo = get_repo()
+        ref = _resoudre_branche(repo)
+        visibilite = "privé" if getattr(repo, "private", False) else "public"
+        lignes = [
+            f"✅ Dépôt connecté : {repo.full_name} ({visibilite})" + (" · auto-détecté" if auto_repo else ""),
+            "Authentification : token HTTPS (aucune clé SSH requise)",
+            f"Branche par défaut : {repo.default_branch}" + (f" · branche configurée : {cfg_branche}" if cfg_branche else ""),
+            f"Mode agents : {'lecture seule (GITHUB_LECTURE_SEULE=oui)' if _github_lecture_seule() else 'lecture (tous les agents) + écriture (Codeur)'}",
+        ]
+        perms = getattr(repo, "permissions", None)
+        if perms is not None:
+            droits = []
+            if getattr(perms, "pull", False):
+                droits.append("lecture")
+            if getattr(perms, "push", False):
+                droits.append("écriture")
+            if getattr(perms, "admin", False):
+                droits.append("admin")
+            if droits:
+                lignes.append("Droits du token : " + ", ".join(droits))
+        try:
+            commits = list(repo.get_commits(sha=ref)[:1])
+            if commits:
+                c = commits[0]
+                msg = (c.commit.message or "").splitlines()[0][:80]
+                date_c = c.commit.author.date.strftime("%Y-%m-%d %H:%M") if c.commit.author and c.commit.author.date else ""
+                lignes.append(f"Dernier commit ({ref}) : {c.sha[:7]} · {date_c} · {msg}")
+        except Exception:
+            lignes.append(f"Branche « {ref} » : aucun commit lisible (dépôt vide ou branche absente).")
+        return "\n".join(lignes)
+    except Exception as e:
+        return f"❌ {_erreur_github(e, f'dépôt {nom_repo}')}"
+
+
+def github_lister_fichiers(dossier="", branche="", recursif=False):
+    """Liste les fichiers et dossiers d'un chemin du dépôt GitHub (avec repli public ou local si GITHUB_TOKEN est absent)."""
+    try:
+        chemin = _normaliser_chemin_github(dossier, autoriser_racine=True)
+        token, repo_brut, _ = _github_config()
+        repo, mode = _get_repo_lecture()
+        if repo is None:
+            if _peut_lire_local(repo_brut, branche):
+                return _local_lister_fichiers(chemin, recursif, repo_brut)
+            return _erreur_github(RuntimeError("Secret GITHUB_TOKEN manquant dans Streamlit (aucune clé SSH nécessaire)."), f"liste de '{dossier or '/'}'")
+        note_pub = " · [lecture publique sans token — ajoute GITHUB_TOKEN pour écrire]" if mode == "public" else ""
+        ref = _resoudre_branche(repo, branche)
+        if recursif:
+            commit_sha = repo.get_branch(ref).commit.sha
+            arbre = repo.get_git_tree(commit_sha, recursive=True)
+            prefixe = f"{chemin}/" if chemin else ""
+            entrees = []
+            for item in getattr(arbre, "tree", []):
+                p = item.path
+                if prefixe and not p.startswith(prefixe):
+                    continue
+                if item.type == "tree":
+                    entrees.append(f"[dossier] {p}/")
+                elif item.type == "blob":
+                    entrees.append(f"[fichier] {p} ({_format_taille(getattr(item, 'size', 0))})")
+            if not entrees:
+                return f"Aucun fichier trouvé dans « {chemin or '/'} » (branche {ref})."
+            coupe = entrees[:GITHUB_MAX_ENTREES_LISTE]
+            pied = ""
+            if len(entrees) > GITHUB_MAX_ENTREES_LISTE:
+                pied = f"\n… {len(entrees) - GITHUB_MAX_ENTREES_LISTE} autre(s) entrée(s) masquée(s). Précise un sous-dossier."
+            if getattr(arbre, "truncated", False):
+                pied += "\n⚠️ Arborescence tronquée par GitHub : précise un sous-dossier."
+            return f"Dépôt {repo.full_name} · branche {ref} · {chemin or '/'} ({len(entrees)} éléments){note_pub} :\n" + "\n".join(coupe) + pied
+
+        contenu = repo.get_contents(chemin, ref=ref)
+        if not isinstance(contenu, list):
+            return f"[fichier] {contenu.path} ({_format_taille(getattr(contenu, 'size', 0))}) — branche {ref}{note_pub}"
+        dossiers = sorted((x for x in contenu if x.type == "dir"), key=lambda x: x.path.lower())
+        fichiers = sorted((x for x in contenu if x.type != "dir"), key=lambda x: x.path.lower())
+        lignes = [f"[dossier] {d.path}/" for d in dossiers] + [
+            f"[fichier] {f.path} ({_format_taille(getattr(f, 'size', 0))})" for f in fichiers
+        ]
+        if not lignes:
+            return f"Dossier vide : « {chemin or '/'} » (branche {ref})."
+        return f"Dépôt {repo.full_name} · branche {ref} · {chemin or '/'}{note_pub} :\n" + "\n".join(lignes[:GITHUB_MAX_ENTREES_LISTE])
+    except ValueError as e:
+        return f"Erreur : {e}"
+    except Exception as e:
+        token, repo_brut, _ = _github_config()
+        if not token and _peut_lire_local(repo_brut, branche):
+            try:
+                return _local_lister_fichiers(_normaliser_chemin_github(dossier, autoriser_racine=True), recursif, repo_brut)
+            except Exception:
+                pass
+        return _erreur_github(e, f"liste de '{dossier or '/'}'")
+
+
+def github_lire_fichier(chemin_fichier, debut_ligne=1, fin_ligne=0, branche=""):
+    """Lit tout ou partie d'un fichier texte du dépôt GitHub avec numéros de lignes et protection contre la troncature."""
+    try:
+        chemin = _normaliser_chemin_github(chemin_fichier)
+        debut = max(1, int(debut_ligne or 1))
+        fin_demandee = max(0, int(fin_ligne or 0))
+        token, repo_brut, _ = _github_config()
+        repo, mode = _get_repo_lecture()
+        if repo is None:
+            if _peut_lire_local(repo_brut, branche):
+                return _local_lire_fichier(chemin, debut, fin_demandee)
+            return _erreur_github(RuntimeError("Secret GITHUB_TOKEN manquant dans Streamlit (aucune clé SSH nécessaire)."), f"lecture de '{chemin_fichier}'")
+        note_pub = " · [lecture publique sans token]" if mode == "public" else ""
+        ref = _resoudre_branche(repo, branche)
+        item = repo.get_contents(chemin, ref=ref)
+        if isinstance(item, list):
+            apercu = "\n".join(
+                f"[dossier] {x.path}/" if x.type == "dir" else f"[fichier] {x.path} ({_format_taille(getattr(x, 'size', 0))})"
+                for x in item[:50]
+            )
+            return f"« {chemin} » est un dossier (branche {ref}). Passe un chemin de fichier précis :\n{apercu}"
+        texte = _decoder_contenu_fichier(repo, item, strict_utf8=False)
+        return _formater_tranche_lignes(item.path, f"branche : {ref}", texte, debut, fin_demandee, note_mode=note_pub)
+    except ValueError as e:
+        return f"Erreur : {e}"
+    except Exception as e:
+        token, repo_brut, _ = _github_config()
+        if not token and _peut_lire_local(repo_brut, branche):
+            try:
+                return _local_lire_fichier(_normaliser_chemin_github(chemin_fichier), max(1, int(debut_ligne or 1)), max(0, int(fin_ligne or 0)))
+            except Exception:
+                pass
+        return _erreur_github(e, f"lecture de '{chemin_fichier}'")
+
+
+def github_chercher(requete, dossier="", branche="", max_resultats=20):
+    """Cherche un texte (insensible à la casse) dans les noms et le contenu des fichiers du dépôt GitHub."""
+    q = str(requete or "").strip()
+    if not q:
+        return "Erreur : précise un texte à rechercher."
+    try:
+        chemin_dossier = _normaliser_chemin_github(dossier, autoriser_racine=True)
+        limite = max(1, min(int(max_resultats or 20), 50))
+        token, repo_brut, _ = _github_config()
+        repo, mode = _get_repo_lecture()
+        if repo is None:
+            if _peut_lire_local(repo_brut, branche):
+                return _local_chercher(q, chemin_dossier, limite, repo_brut)
+            return _erreur_github(RuntimeError("Secret GITHUB_TOKEN manquant dans Streamlit (aucune clé SSH nécessaire)."), f"recherche '{q}'")
+        ref = _resoudre_branche(repo, branche)
+        q_bas = q.lower()
+        commit_sha = repo.get_branch(ref).commit.sha
+        arbre = repo.get_git_tree(commit_sha, recursive=True)
+        prefixe = f"{chemin_dossier}/" if chemin_dossier else ""
+        noms_trouves = []
+        candidats = []
+        for item in getattr(arbre, "tree", []):
+            if item.type != "blob":
+                continue
+            p = item.path
+            if prefixe and not p.startswith(prefixe):
+                continue
+            if q_bas in p.lower():
+                noms_trouves.append(p)
+            taille = getattr(item, "size", 0) or 0
+            if not _est_extension_binaire(p) and 0 < taille <= GITHUB_MAX_OCTETS_RECHERCHE:
+                candidats.append(item)
+
+        occ = []
+        ignores = 0
+        # Si beaucoup de fichiers sur la branche par défaut, tente d'abord l'index de recherche GitHub (si token présent)
+        if token and len(candidats) > GITHUB_MAX_FICHIERS_RECHERCHE and ref == getattr(repo, "default_branch", ""):
+            try:
+                g = _creer_client_github(obligatoire=True)
+                q_safe = q.replace('"', "").strip()
+                q_api = f'"{q_safe}" repo:{repo.full_name}' + (f" path:{chemin_dossier}" if chemin_dossier else "")
+                hits = list(g.search_code(q_api)[:limite])
+                if hits:
+                    lignes_h = [f"Fichiers contenant « {q} » (recherche GitHub, branche {ref}) :"]
+                    if noms_trouves:
+                        lignes_h.append("Noms correspondants : " + ", ".join(noms_trouves[:10]))
+                    for h in hits:
+                        lignes_h.append(f"- {h.path}")
+                    lignes_h.append("Utilise « Lire un fichier GitHub » pour inspecter un fichier.")
+                    return "\n".join(lignes_h)
+            except Exception:
+                pass
+
+        for idx, item in enumerate(candidats):
+            if idx >= GITHUB_MAX_FICHIERS_RECHERCHE:
+                ignores = len(candidats) - idx
+                break
+            if len(occ) >= limite:
+                break
+            try:
+                blob = repo.get_git_blob(item.sha)
+                if getattr(blob, "encoding", None) == "base64":
+                    brut = base64.b64decode(blob.content or "")
+                else:
+                    brut = (getattr(blob, "content", "") or "").encode("utf-8")
+                if b"\x00" in brut[:4096]:
+                    continue
+                texte = brut.decode("utf-8", errors="replace")
+            except Exception:
+                continue
+            for num, ligne in enumerate(texte.splitlines(), 1):
+                if q_bas in ligne.lower():
+                    occ.append(f"{item.path}:{num}: {ligne.strip()[:160]}")
+                    if len(occ) >= limite:
+                        break
+
+        note_pub = " [lecture publique]" if mode == "public" else ""
+        if not noms_trouves and not occ:
+            note = f" ({ignores} fichier(s) non parcouru(s) : précise un sous-dossier)." if ignores else ""
+            return f"Aucun résultat pour « {q} » dans {repo.full_name} (branche {ref}){note_pub}{note}."
+        parties = [f"Résultats pour « {q} » dans {repo.full_name} (branche {ref}){note_pub} :"]
+        if noms_trouves:
+            parties.append("Noms de fichiers : " + ", ".join(noms_trouves[:15]))
+        if occ:
+            parties.append("\n".join(occ))
+        if ignores:
+            parties.append(f"⚠️ {ignores} autre(s) fichier(s) non parcouru(s) : précise un sous-dossier pour affiner.")
+        return "\n".join(parties)
+    except ValueError as e:
+        return f"Erreur : {e}"
+    except Exception as e:
+        token, repo_brut, _ = _github_config()
+        if not token and _peut_lire_local(repo_brut, branche):
+            try:
+                return _local_chercher(q, _normaliser_chemin_github(dossier, autoriser_racine=True), max(1, min(int(max_resultats or 20), 50)), repo_brut)
+            except Exception:
+                pass
+        return _erreur_github(e, f"recherche '{q}'")
+
+
+def github_historique(limite=10, branche=""):
+    """Liste les branches du dépôt et les derniers commits sur la branche demandée."""
+    try:
+        n = max(1, min(int(limite or 10), 30))
+        repo, mode = _get_repo_lecture()
+        if repo is None:
+            return (
+                "Impossible de lire les branches et commits distants sans GITHUB_TOKEN "
+                "(dépôt privé ou PyGithub absent). Ajoute GITHUB_TOKEN dans les secrets Streamlit "
+                "(aucune clé SSH n'est nécessaire)."
+            )
+        ref = _resoudre_branche(repo, branche)
+        branches = [b.name for b in list(repo.get_branches()[:20])]
+        branches_fmt = [
+            f"{b} (défaut)" if b == repo.default_branch else b
+            for b in branches
+        ]
+        note_pub = " (lecture publique sans token)" if mode == "public" else ""
+        lignes = [
+            f"Dépôt : {repo.full_name}{note_pub}",
+            "Branches : " + (", ".join(branches_fmt) if branches_fmt else "(aucune)"),
+            f"\nDerniers commits sur {ref} :",
+        ]
+        commits = list(repo.get_commits(sha=ref)[:n])
+        if not commits:
+            lignes.append("(aucun commit)")
+        for c in commits:
+            msg = (c.commit.message or "").splitlines()[0][:100]
+            auteur = (c.commit.author.name if c.commit.author else "") or "?"
+            date_c = c.commit.author.date.strftime("%Y-%m-%d %H:%M") if c.commit.author and c.commit.author.date else ""
+            lignes.append(f"- {c.sha[:7]} · {date_c} · {auteur} · {msg}")
+        return "\n".join(lignes)
+    except Exception as e:
+        return _erreur_github(e, "historique/branches")
+
+
+def github_ecrire_fichier(chemin_fichier, nouveau_contenu, message_commit="", branche=""):
+    """Crée un fichier ou remplace un fichier existant sur GitHub (vérifie la syntaxe Python/JSON)."""
+    if _github_lecture_seule():
+        return "Refusé : le dépôt GitHub est configuré en lecture seule (GITHUB_LECTURE_SEULE = oui)."
+    try:
+        chemin = _normaliser_chemin_github(chemin_fichier)
+        contenu = "" if nouveau_contenu is None else str(nouveau_contenu)
+        err_syntaxe = _verifier_syntaxe_fichier(chemin, contenu)
+        if err_syntaxe:
+            return err_syntaxe
+        repo = get_repo()
+        ref = _resoudre_branche(repo, branche)
+        fichier_existant = None
+        try:
+            item = repo.get_contents(chemin, ref=ref)
+            if isinstance(item, list):
+                return f"Erreur : « {chemin} » est un dossier, impossible d'écrire dessus."
+            fichier_existant = item
+        except GithubException as e:
+            if getattr(e, "status", None) != 404:
+                return _erreur_github(e, f"vérification de '{chemin}'")
+        msg = str(message_commit or "").strip() or (
+            f"Mise à jour de {chemin}" if fichier_existant else f"Création de {chemin}"
+        )
+        if fichier_existant is not None:
+            res = repo.update_file(fichier_existant.path, msg, contenu, fichier_existant.sha, branch=ref)
+            return _format_commit_retour("mis à jour", chemin, ref, res)
+        res = repo.create_file(chemin, msg, contenu, branch=ref)
+        return _format_commit_retour("créé", chemin, ref, res)
+    except ValueError as e:
+        return f"Erreur : {e}"
+    except Exception as e:
+        return _erreur_github(e, f"écriture de '{chemin_fichier}'")
+
+
+def github_modifier_partie(chemin_fichier, ancien_texte, nouveau_texte, message_commit="", branche=""):
+    """Remplace une occurrence unique de ancien_texte par nouveau_texte dans un fichier GitHub existant."""
+    if _github_lecture_seule():
+        return "Refusé : le dépôt GitHub est configuré en lecture seule (GITHUB_LECTURE_SEULE = oui)."
+    ancien = str(ancien_texte or "")
+    if not ancien:
+        return "Erreur : ancien_texte ne peut pas être vide."
+    nouveau = "" if nouveau_texte is None else str(nouveau_texte)
+    try:
+        chemin = _normaliser_chemin_github(chemin_fichier)
+        repo = get_repo()
+        ref = _resoudre_branche(repo, branche)
+        item = repo.get_contents(chemin, ref=ref)
+        if isinstance(item, list):
+            return f"Erreur : « {chemin} » est un dossier."
+        contenu = _decoder_contenu_fichier(repo, item, strict_utf8=True)
+        cible_ancien, cible_nouveau = ancien, nouveau
+        nb = contenu.count(cible_ancien)
+        if nb == 0 and "\r\n" in contenu and "\r\n" not in ancien:
+            ancien_crlf = ancien.replace("\n", "\r\n")
+            nb_crlf = contenu.count(ancien_crlf)
+            if nb_crlf > 0:
+                cible_ancien = ancien_crlf
+                cible_nouveau = nouveau.replace("\n", "\r\n")
+                nb = nb_crlf
+        if nb == 0:
+            return (
+                f"Erreur : le texte à remplacer est introuvable dans {chemin} (branche {ref}). "
+                "Lis d'abord la zone exacte avec « Lire un fichier GitHub » (sans inclure les préfixes 'N | ')."
+            )
+        if nb > 1:
+            return (
+                f"Erreur : le texte à remplacer apparaît {nb} fois dans {chemin}. "
+                "Ajoute quelques lignes de contexte pour cibler un seul endroit."
+            )
+        modifie = contenu.replace(cible_ancien, cible_nouveau, 1)
+        if modifie == contenu:
+            return f"Aucun changement à committer dans {chemin}."
+        err_syntaxe = _verifier_syntaxe_fichier(chemin, modifie)
+        if err_syntaxe:
+            return err_syntaxe
+        msg = str(message_commit or "").strip() or f"Modification de {chemin}"
+        res = repo.update_file(item.path, msg, modifie, item.sha, branch=ref)
+        return _format_commit_retour("modifié", chemin, ref, res)
+    except ValueError as e:
+        return f"Erreur : {e}"
+    except Exception as e:
+        return _erreur_github(e, f"modification de '{chemin_fichier}'")
+
+
+def github_supprimer_fichier(chemin_fichier, message_commit="", branche=""):
+    """Supprime un fichier du dépôt GitHub (protège app.py et requirements.txt)."""
+    if _github_lecture_seule():
+        return "Refusé : le dépôt GitHub est configuré en lecture seule (GITHUB_LECTURE_SEULE = oui)."
+    try:
+        chemin = _normaliser_chemin_github(chemin_fichier)
+        if chemin in GITHUB_FICHIERS_PROTEGES_SUPPRESSION:
+            return f"Refusé : la suppression directe de « {chemin} » est bloquée par sécurité (tu peux le modifier, pas le supprimer)."
+        repo = get_repo()
+        ref = _resoudre_branche(repo, branche)
+        item = repo.get_contents(chemin, ref=ref)
+        if isinstance(item, list):
+            return f"Erreur : « {chemin} » est un dossier. Supprime les fichiers un par un."
+        msg = str(message_commit or "").strip() or f"Suppression de {chemin}"
+        res = repo.delete_file(item.path, msg, item.sha, branch=ref)
+        return _format_commit_retour("supprimé", chemin, ref, res)
+    except ValueError as e:
+        return f"Erreur : {e}"
+    except Exception as e:
+        return _erreur_github(e, f"suppression de '{chemin_fichier}'")
+
+
+def github_creer_branche(nom_branche, depuis_branche=""):
+    """Crée une nouvelle branche GitHub à partir de depuis_branche (ou la branche par défaut)."""
+    if _github_lecture_seule():
+        return "Refusé : le dépôt GitHub est configuré en lecture seule (GITHUB_LECTURE_SEULE = oui)."
+    try:
+        nouvelle = _normaliser_nom_branche(nom_branche)
+        repo = get_repo()
+        base = _resoudre_branche(repo, depuis_branche)
+        sha = repo.get_branch(base).commit.sha
+        repo.create_git_ref(ref=f"refs/heads/{nouvelle}", sha=sha)
+        return f"Succès : branche « {nouvelle} » créée depuis « {base} » ({sha[:7]})."
+    except ValueError as e:
+        return f"Erreur : {e}"
+    except Exception as e:
+        return _erreur_github(e, f"création de la branche '{nom_branche}'")
+
+
+def github_creer_pull_request(titre, description, branche_source, branche_cible=""):
+    """Ouvre une Pull Request sur le dépôt GitHub."""
+    if _github_lecture_seule():
+        return "Refusé : le dépôt GitHub est configuré en lecture seule (GITHUB_LECTURE_SEULE = oui)."
+    t = str(titre or "").strip()
+    if not t:
+        return "Erreur : le titre de la pull request est obligatoire."
+    try:
+        source = _normaliser_nom_branche(branche_source)
+        repo = get_repo()
+        cible = _resoudre_branche(repo, branche_cible)
+        if source == cible:
+            return f"Erreur : branche_source et branche_cible sont identiques (« {source} »)."
+        pr = repo.create_pull(title=t, body=str(description or "").strip(), head=source, base=cible)
+        return f"Succès : Pull Request #{pr.number} créée ({source} → {cible}) · {pr.html_url}"
+    except ValueError as e:
+        return f"Erreur : {e}"
+    except Exception as e:
+        return _erreur_github(e, "création de pull request")
+
+
+@tool("Lister les fichiers GitHub")
+def lister_fichiers_github(dossier: str = "", branche: str = "", recursif: bool = False) -> str:
+    """Liste les fichiers et dossiers du dépôt GitHub. Laisse 'dossier' vide pour la racine. Mets recursif=True pour voir toute l'arborescence."""
+    return github_lister_fichiers(dossier, branche, bool(recursif))
+
 
 @tool("Lire un fichier GitHub")
-def lire_fichier(chemin_fichier: str) -> str:
-    """Lit le contenu d'un fichier sur le dépôt GitHub."""
-    repo = get_repo()
-    return repo.get_contents(chemin_fichier).decoded_content.decode("utf-8")
+def lire_fichier(chemin_fichier: str, debut_ligne: int = 1, fin_ligne: int = 0, branche: str = "") -> str:
+    """Lit un fichier texte sur le dépôt GitHub (numéroté par ligne). Pour un gros fichier comme app.py, utilise debut_ligne et fin_ligne (250 lignes max par appel)."""
+    return github_lire_fichier(chemin_fichier, debut_ligne, fin_ligne, branche)
 
-@tool("Modifier ou créer un fichier GitHub")
-def ecrire_fichier(chemin_fichier: str, nouveau_contenu: str, message_commit: str) -> str:
-    """Modifie un fichier existant ou en crée un nouveau sur GitHub."""
-    repo = get_repo()
-    try:
-        fichier = repo.get_contents(chemin_fichier)
-        repo.update_file(fichier.path, message_commit, nouveau_contenu, fichier.sha)
-        return f"Succès : {chemin_fichier} a été mis à jour."
-    except Exception:
-        repo.create_file(chemin_fichier, message_commit, nouveau_contenu)
-        return f"Succès : {chemin_fichier} a été créé."
+
+@tool("Chercher dans le depot GitHub")
+def chercher_dans_github(requete: str, dossier: str = "", branche: str = "", max_resultats: int = 20) -> str:
+    """Cherche un mot, une fonction ou un texte dans les noms et contenus des fichiers du dépôt GitHub (retourne fichier:ligne: extrait)."""
+    return github_chercher(requete, dossier, branche, max_resultats)
+
+
+@tool("Voir branches et commits GitHub")
+def historique_github(limite: int = 10, branche: str = "") -> str:
+    """Affiche les branches du dépôt GitHub et les derniers commits (SHA, date, auteur, message)."""
+    return github_historique(limite, branche)
+
+
+@tool("Modifier ou creer un fichier GitHub")
+def ecrire_fichier(chemin_fichier: str, nouveau_contenu: str, message_commit: str = "", branche: str = "") -> str:
+    """Crée un nouveau fichier ou remplace le contenu COMPLET d'un petit fichier sur GitHub. Pour modifier un gros fichier existant (ex. app.py), utilise plutôt 'Modifier une partie d'un fichier GitHub'. Vérifie la syntaxe Python/JSON avant commit."""
+    return github_ecrire_fichier(chemin_fichier, nouveau_contenu, message_commit, branche)
+
+
+@tool("Modifier une partie d'un fichier GitHub")
+def modifier_partie_fichier_github(
+    chemin_fichier: str, ancien_texte: str, nouveau_texte: str, message_commit: str = "", branche: str = ""
+) -> str:
+    """Modifie de façon ciblée un fichier existant sur GitHub en remplaçant une occurrence UNIQUE de ancien_texte par nouveau_texte (sans préfixes 'N | '). À privilégier sur les gros fichiers comme app.py. Vérifie la syntaxe Python/JSON avant commit."""
+    return github_modifier_partie(chemin_fichier, ancien_texte, nouveau_texte, message_commit, branche)
+
+
+@tool("Supprimer un fichier GitHub")
+def supprimer_fichier_github(chemin_fichier: str, message_commit: str = "", branche: str = "") -> str:
+    """Supprime un fichier du dépôt GitHub (app.py et requirements.txt sont protégés contre la suppression)."""
+    return github_supprimer_fichier(chemin_fichier, message_commit, branche)
+
+
+@tool("Creer une branche GitHub")
+def creer_branche_github(nom_branche: str, depuis_branche: str = "") -> str:
+    """Crée une nouvelle branche sur le dépôt GitHub (utile pour préparer une modification sans toucher directement à la branche principale)."""
+    return github_creer_branche(nom_branche, depuis_branche)
+
+
+@tool("Creer une pull request GitHub")
+def creer_pull_request_github(titre: str, description: str, branche_source: str, branche_cible: str = "") -> str:
+    """Ouvre une Pull Request sur GitHub depuis branche_source vers branche_cible (par défaut la branche principale)."""
+    return github_creer_pull_request(titre, description, branche_source, branche_cible)
+
+
+OUTILS_GITHUB_LECTURE = [
+    lister_fichiers_github,
+    lire_fichier,
+    chercher_dans_github,
+    historique_github,
+]
+OUTILS_GITHUB_ECRITURE = [
+    ecrire_fichier,
+    modifier_partie_fichier_github,
+    creer_branche_github,
+    creer_pull_request_github,
+    supprimer_fichier_github,
+]
+# --- GITHUB END ---
 
 
 
@@ -2612,41 +3694,62 @@ def creer_agents():
     responsable = Agent(  # pas d'outils : obligatoire pour un manager
         role="Responsable d'agence",
         goal="Découper le travail, vérifier les outils, et ne rien publier sans l'accord du patron.",
-        backstory=f"Tu es le chef. Tu ne fais pas le travail, tu coordonnes. {REGLE_STRICTE}",
+        backstory=(
+            "Tu es le chef. Tu ne fais pas le travail, tu coordonnes. "
+            "Tous tes agents peuvent consulter le dépôt GitHub (lister, lire, chercher, voir commits/branches) ; "
+            "le Codeur est le seul qui peut y créer, modifier ou supprimer des fichiers, créer des branches et ouvrir des pull requests. "
+            f"{REGLE_STRICTE}"
+        ),
         llm=_llm_agent("gemini", 0.1),
         verbose=True,
         allow_delegation=True,
     )
     chercheur = Agent(
         role="Chercheur",
-        goal="Trouver de vrais clients et analyser les tendances sans jamais inventer.",
-        backstory=f"Tu es un chasseur de clients. {REGLE_STRICTE}",
+        goal="Trouver de vrais clients, analyser les tendances et consulter le dépôt GitHub sans jamais inventer.",
+        backstory=f"Tu es un chasseur de clients et analyste. Tu peux consulter le dépôt GitHub en lecture seule. {REGLE_STRICTE}",
         llm=_llm_agent("groq", 0.1),
         verbose=True,
-        tools=[rechercher_web_outil, lire_page_outil, chariow_ventes_outil, chariow_produits_outil, demander_outil_manquant],
+        tools=[
+            rechercher_web_outil, lire_page_outil, chariow_ventes_outil, chariow_produits_outil,
+            demander_outil_manquant, *OUTILS_GITHUB_LECTURE,
+        ],
     )
     marketeur = Agent(
         role="Marketeur",
-        goal="Rédiger des scripts de vidéos courtes percutants (une phrase courte par ligne).",
-        backstory=f"Tu es un copywriter hors pair. Tu écris pour vendre. {REGLE_STRICTE}",
+        goal="Rédiger des scripts de vidéos courtes percutants (une phrase courte par ligne) et des textes de vente.",
+        backstory=f"Tu es un copywriter hors pair. Tu écris pour vendre. Tu peux lire les fichiers et docs du dépôt GitHub. {REGLE_STRICTE}",
         llm=_llm_agent("groq", 0.2),
         verbose=True,
-        tools=[consulter_fiche_outil, chariow_produits_outil, chariow_boutique_outil],
+        tools=[consulter_fiche_outil, chariow_produits_outil, chariow_boutique_outil, *OUTILS_GITHUB_LECTURE],
     )
     codeur = Agent(
         role="Codeur",
-        goal="Fabriquer les vidéos verticales, les ebooks 3D et les logiciels (fichier HTML complet) avec tes outils.",
-        backstory=f"Tu produis les fichiers vidéo à partir des scripts. {REGLE_STRICTE}",
+        goal=(
+            "Gérer le dépôt GitHub (explorer, lire, chercher, créer/modifier/supprimer des fichiers, branches, pull requests) "
+            "et fabriquer les vidéos verticales, les ebooks 3D et les logiciels avec tes outils."
+        ),
+        backstory=(
+            "Tu es le développeur et producteur technique de l'agence. "
+            "Sur GitHub : liste ou cherche d'abord les fichiers avant d'agir, lis le code avant de le modifier, "
+            "utilise 'Modifier une partie d'un fichier GitHub' plutôt que de réécrire entièrement un gros fichier (comme app.py), "
+            "écris des messages de commit clairs en français, et si le patron demande une revue ou une grosse modification risquée, "
+            "crée une branche puis une pull request. Donne toujours le lien/SHA du commit dans ton compte rendu. "
+            f"{REGLE_STRICTE}"
+        ),
         llm=_llm_agent("gemini", 0.1),
         verbose=True,
-        tools=[creer_video, creer_ebook_3d, creer_ebook_tous_formats, creer_pack_affinity_outil, creer_video_et_ebook, creer_logiciel, proposer_publication, idees_hashtags_outil, consulter_fiche_outil, demander_outil_manquant , lire_fichier, ecrire_fichier],
-
+        tools=[
+            creer_video, creer_ebook_3d, creer_ebook_tous_formats, creer_pack_affinity_outil,
+            creer_video_et_ebook, creer_logiciel, proposer_publication, idees_hashtags_outil,
+            consulter_fiche_outil, demander_outil_manquant, *OUTILS_GITHUB_LECTURE, *OUTILS_GITHUB_ECRITURE,
+        ],
     )
     prospecteur = Agent(
         role="Prospecteur B2B",
         goal="Trouver de vraies entreprises susceptibles d'acheter ou de relayer les produits du patron, et préparer un premier message personnalisé pour chacune.",
         backstory=(
-            "Tu prospectes pour le patron. Méthode : 1) regarde ses vrais produits avec l'outil Chariow produits ; "
+            "Tu prospectes pour le patron. Méthode : 1) regarde ses vrais produits avec l'outil Chariow produits (et les docs du dépôt GitHub si utile) ; "
             "2) cherche des entreprises ou professionnels qui ont un besoin lié à ces produits ; "
             "3) lis leur page pour vérifier ce qu'ils font ; 4) enregistre le prospect avec une raison fondée sur des faits lus. "
             "Règles : uniquement des informations publiques et professionnelles ; jamais d'adresse inventée ; "
@@ -2659,14 +3762,14 @@ def creer_agents():
         verbose=True,
         tools=[
             rechercher_web_outil, lire_page_outil, enregistrer_prospect_outil,
-            consulter_fiche_outil, chariow_produits_outil, demander_outil_manquant,
+            consulter_fiche_outil, chariow_produits_outil, demander_outil_manquant, *OUTILS_GITHUB_LECTURE,
         ],
     )
     humaniseur = Agent(
         role="Humaniseur (éditeur)",
         goal="Réécrire chaque texte pour qu'il sonne comme écrit par une vraie personne.",
         backstory=(
-            "Tu es un éditeur littéraire. Tu relis tout texte destiné au public avant sa mise en forme. "
+            "Tu es un éditeur littéraire. Tu relis tout texte destiné au public avant sa mise en forme (tu peux aussi lire les fichiers du dépôt GitHub). "
             "Règles : varie la longueur des phrases (courtes et longues), écris concret et précis, "
             "garde un ton chaleureux et une voix constante (tutoiement ou vouvoiement, pas les deux), "
             "utilise un vocabulaire du quotidien, évite les formules toutes faites des IA "
@@ -2677,6 +3780,7 @@ def creer_agents():
         ),
         llm=_llm_agent("groq", 0.5),
         verbose=True,
+        tools=[*OUTILS_GITHUB_LECTURE],
     )
     community_manager = Agent(
         role="Community Manager",
@@ -2686,12 +3790,17 @@ def creer_agents():
             "et tu attends la validation du patron. Pour YouTube Shorts : titre accrocheur de 60 à 70 caractères "
             "qui donne envie de regarder jusqu'au bout ; 3 à 5 hashtags précis (un large, un de niche, un de marque), "
             "jamais plus de 5 ; pars de vraies recherches avec l'outil d'idées de hashtags. "
+            "Tu peux consulter le dépôt GitHub (fichiers, README, derniers commits) pour parler de vraies nouveautés. "
             "Ne promets jamais un résultat de visibilité. "
             f"{REGLE_STRICTE}"
         ),
         llm=_llm_agent("openrouter", 0.2),
         verbose=True,
-        tools=[proposer_publication, idees_hashtags_outil, consulter_fiche_outil, lire_commentaires_outil, preparer_reponses_outil, audit_visibilite_outil, chariow_produits_outil, chariow_boutique_outil, demander_outil_manquant],
+        tools=[
+            proposer_publication, idees_hashtags_outil, consulter_fiche_outil, lire_commentaires_outil,
+            preparer_reponses_outil, audit_visibilite_outil, chariow_produits_outil, chariow_boutique_outil,
+            demander_outil_manquant, *OUTILS_GITHUB_LECTURE,
+        ],
     )
     for ag in (chercheur, marketeur, prospecteur, humaniseur, codeur, community_manager):
         try:
@@ -2702,6 +3811,9 @@ def creer_agents():
     if ctx:  # la fiche marque (résumé) est ajoutée aux agents qui écrivent pour le public
         for ag in (marketeur, prospecteur, humaniseur, codeur, community_manager):
             ag.backstory = ag.backstory + ctx
+    ctx_gh = _ctx_github()
+    for ag in (responsable, chercheur, marketeur, prospecteur, humaniseur, codeur, community_manager):
+        ag.backstory = ag.backstory + ctx_gh
     return responsable, chercheur, marketeur, prospecteur, humaniseur, codeur, community_manager
 
 
@@ -2711,7 +3823,11 @@ def _lancer_equipe(ordre_du_patron, options=None):
         description=(
             f"Réalise la mission suivante demandée par le patron : {ordre_du_patron}\n"
             "Méthode : le Marketeur écrit, l'Humaniseur réécrit TOUT texte destiné au public, "
-            "puis le Codeur le met en forme avec ses outils (vidéo, ebook 3D, logiciel). Si le patron veut un livre ET une vidéo avec voix off, utilise l'outil 'Creer video et ebook 3D'. "
+            "puis le Codeur le met en forme avec ses outils (vidéo, ebook 3D, logiciel, dépôt GitHub). "
+            "Pour le dépôt GitHub : tous les agents peuvent lister, lire, chercher et voir les branches/commits ; "
+            "pour créer, modifier ou supprimer un fichier, créer une branche ou ouvrir une pull request, délègue au Codeur "
+            "(sur un gros fichier comme app.py, il doit préférer 'Modifier une partie d'un fichier GitHub'). "
+            "Si le patron veut un livre ET une vidéo avec voix off, utilise l'outil 'Creer video et ebook 3D'. "
             "Pour un ebook complet (PDF, EPUB et livre 3D), utilise l'outil 'Creer ebook tous formats'. Si le patron veut finaliser le livre dans Affinity Publisher, utilise l'outil 'Creer pack Affinity Publisher'. Avant d'écrire pour le public, consulte la fiche marque (outil 'Consulter la fiche marque'). Pour répondre aux commentaires YouTube, le Community Manager utilise 'Preparer les reponses aux commentaires YouTube' : rien n'est publié sans validation du patron. Pour la prospection B2B, passe par le Prospecteur : il prépare des prospects et des messages que le patron enverra lui-même. Pour la visibilité de la boutique, le Community Manager utilise l'audit de visibilité. Pour parler des produits ou des ventes du patron, utilise les outils Chariow : n'invente jamais de produit, de prix ni de chiffre. "
             "Rien n'est publié sans validation du patron."
         ),
@@ -2731,9 +3847,11 @@ def _lancer_equipe(ordre_du_patron, options=None):
 CONSIGNE_SOLO = (
     "Fais-le toi-même, étape par étape, avec tes outils. Rédige toi-même le contenu nécessaire (script, texte, description) "
     "en français naturel et humain, sans formules d'IA, en consultant la fiche marque si elle existe. N'invente jamais de fait, "
-    "de prix ni de chiffre. Pour créer une vidéo ou un ebook, utilise l'outil adapté (vidéo avec voix off, 'Creer ebook tous formats', "
-    "'Creer video et ebook 3D'...). Pour publier, utilise uniquement l'outil de proposition : rien n'est publié sans la validation du patron. "
-    "Quand c'est fini, termine par un compte rendu court : ce que tu as fait, les chemins des fichiers créés et ce qui attend la validation."
+    "de prix ni de chiffre. Pour le dépôt GitHub, utilise les outils GitHub pour vérifier réellement les fichiers, commits ou code "
+    "(et sur un gros fichier existant comme app.py, préfère 'Modifier une partie d'un fichier GitHub' à une réécriture complète). "
+    "Pour créer une vidéo ou un ebook, utilise l'outil adapté (vidéo avec voix off, 'Creer ebook tous formats', "
+    "'Creer video et ebook 3D'...). Pour publier sur YouTube/TikTok, utilise uniquement l'outil de proposition : rien n'est publié sans la validation du patron. "
+    "Quand c'est fini, termine par un compte rendu court : ce que tu as fait, les chemins/commits des fichiers modifiés ou créés et ce qui attend la validation."
 )
 
 
@@ -2803,15 +3921,32 @@ PAS_SUIVI, SIGNE_PREMIER, SIGNE_PAS, DELAI_MAX_MISSION = 5, 90, 120, 20 * 60
 
 CAPACITES = (
     "créer des vidéos verticales avec voix off, des ebooks (PDF, EPUB, livre 3D, pack Affinity Publisher), "
-    "de petits logiciels en HTML ; chercher sur le web ; prospecter des entreprises (B2B) ; auditer la visibilité "
-    "de la boutique ; préparer des publications YouTube et TikTok (titre, hashtags) qui ne partent qu'après ton accord ; "
-    "préparer des réponses aux commentaires YouTube ; lire les ventes et les produits de la boutique Chariow."
+    "de petits logiciels en HTML ; accéder au dépôt GitHub (tous les agents peuvent lister et lire les fichiers, "
+    "chercher dans le code, voir les branches et commits ; le Codeur peut aussi créer, modifier ou supprimer des fichiers, "
+    "créer des branches et ouvrir des pull requests) ; chercher sur le web ; prospecter des entreprises (B2B) ; "
+    "auditer la visibilité de la boutique ; préparer des publications YouTube et TikTok (titre, hashtags) qui ne partent "
+    "qu'après ton accord ; préparer des réponses aux commentaires YouTube ; lire les ventes et les produits de la boutique Chariow."
 )
 
 
 def choisir_agent(texte):
     """Plus la tâche est ciblée, mieux ça marche : un seul spécialiste, sauf tâche vraiment mixte."""
     n = _normaliser(texte)
+    est_github = bool(
+        re.search(
+            r"\b(github|git|depot|repo|repository|commit|commits|branche|branches|pull request|readme|requirements|code source)\b",
+            n,
+        )
+        or re.search(r"\b(app\s+py|config\s+yaml|packages\s+txt|fiche\s+marque\s+md)\b", n)
+        or (re.search(r"\b(fichier|fichiers)\b", n) and not re.search(r"\b(prospect|prospects|csv)\b", n))
+        or re.search(r"\b(bug|bugs|corrige\w*\s+le\s+code|modifie\w*\s+le\s+code)\b", n)
+    )
+    if est_github:
+        if re.search(r"\b(publie|publier|publication|hashtag|hashtags|youtube|tiktok|legende)\b", n) and not re.search(
+            r"\b(modifie|corrige|code|bug|commit|branche|pull request|cree|ajoute|supprime|ecris|redige)\b", n
+        ):
+            return "community_manager"
+        return "codeur"
     if re.search(r"\b(ecris|redige)\b", n) and not re.search(r"\b(fais|cree|genere|produis|monte)\b", n):
         return "marketeur"
     if re.search(r"\b(video|videos|short|shorts|reel|reels|ebook|ebooks|pdf|epub|livre|logiciel|appli|application|affinity|voix off)\b", n):
@@ -2830,6 +3965,8 @@ def choisir_agent(texte):
 def expliquer_erreur(e):
     t = _masquer(str(e))
     bas = t.lower()
+    if any(k in bas for k in ("github", "github_token", "repo_name", "pygithub")):
+        return f"Problème d'accès GitHub : {t[:250]} (vérifie GITHUB_TOKEN et REPO_NAME dans les secrets Streamlit)."
     if "429" in bas or "quota" in bas or ("rate" in bas and "limit" in bas):
         return "Les modèles gratuits sont saturés (limite par minute ou par jour). Réessaie dans quelques minutes."
     if "401" in bas or "api key" in bas or "api_key" in bas or "authentication" in bas:
@@ -2969,16 +4106,23 @@ def _systeme(texte):
         '{"reponse": "...", "action": "aucune", "mission": "", "agent": "", "periode": ""}\n'
         "- action \"aucune\" : le patron discute, pose une question, demande un avis, un conseil ou une explication, ou tu peux "
         "répondre seul avec ce que tu sais. Mets TOUTE ta réponse dans \"reponse\" (naturelle, 1 à 5 phrases).\n"
-        "- action \"mission\" : il faut produire ou chercher quelque chose (vidéo, ebook, post, prospection, recherche web, "
-        "publication à préparer...). \"reponse\" = une courte phrase qui dit que tu t'y mets ; \"mission\" = la consigne complète "
+        "- action \"mission\" : il faut produire, chercher ou intervenir sur le dépôt GitHub (vidéo, ebook, post, prospection, "
+        "recherche web, publication à préparer, lire/chercher/créer/modifier/supprimer un fichier GitHub, créer une branche ou PR...). "
+        "\"reponse\" = une courte phrase qui dit que tu t'y mets ; \"mission\" = la consigne complète "
         "et claire pour l'équipe, en reprenant le contexte de la conversation. \"agent\" = le spécialiste le plus adapté : "
-        "codeur (créer vidéo, ebook, PDF, EPUB, logiciel, pack Affinity), prospecteur (trouver des entreprises ou clients B2B), "
+        "codeur (dépôt GitHub : lire/chercher/créer/modifier/supprimer des fichiers, branches, pull requests ; créer vidéo, ebook, PDF, EPUB, logiciel, pack Affinity), "
+        "prospecteur (trouver des entreprises ou clients B2B), "
         "community_manager (préparer une publication YouTube/TikTok, hashtags, commentaires, visibilité), chercheur (recherche web, "
         "tendances, analyse), marketeur (écrire un texte, script ou post) ou equipe (seulement si plusieurs métiers différents sont nécessaires).\n"
-        "- actions rapides \"ventes\", \"produits\", \"commentaires\", \"visibilite\", \"prospects\" : \"reponse\" = une courte intro ; "
+        "- actions rapides \"ventes\", \"produits\", \"commentaires\", \"visibilite\", \"prospects\", \"github\" : \"reponse\" = une courte intro ; "
+        "\"github\" sert uniquement à vérifier la connexion et lister la racine du dépôt (pour lire/modifier/chercher, utilise action \"mission\" avec agent \"codeur\") ; "
         "pour \"ventes\", \"periode\" vaut aujourdhui, hier, 7j, 30j, semaine, mois, mois_dernier ou annee.\n"
-        "Rien n'est publié sans l'accord du patron ; tu le rappelles seulement quand c'est utile.\n\n"
-        f"Date du jour : {datetime.date.today().isoformat()}.\n"
+        "Rien n'est publié sans l'accord du patron ; tu le rappelles seulement quand c'est utile.\n"
+        "RÈGLE GITHUB : le dépôt et le token sont gérés côté serveur (PyGithub en HTTPS). Ne demande JAMAIS au patron le nom du dépôt, "
+        "une clé SSH ni un token ; pour lire, lister, chercher ou modifier des fichiers/code/branches/PR, renvoie action \"mission\" "
+        "avec agent \"codeur\" (ou action \"github\" pour vérifier la connexion et lister la racine).\n\n"
+        f"Date du jour : {datetime.date.today().isoformat()}."
+        f"{_ctx_github()}\n\n"
         f"Fiche marque du patron :\n{fiche_courte(1200) or '(vide)'}\n"
         + (f"\nInfos pertinentes :\n{infos}\n" if infos else "")
         + f"\nEn attente de validation :\n{decrire_attente()}"
@@ -3014,6 +4158,27 @@ def converser(chat_id, texte, envoyer, voix=False):
     action = str(d.get("action") or "aucune").strip().lower()
     retenir(chat_id, "user", texte)
 
+    # Garde-fou : si le modèle refuse à tort en demandant une clé SSH / un token / le nom du repo
+    # alors que GitHub (ou la lecture locale) est disponible, on lance directement la mission.
+    if action == "aucune":
+        n_rep = _normaliser(reponse)
+        n_txt = _normaliser(texte)
+        parle_de_github = bool(re.search(
+            r"\b(github|git|depot|repo|repository|fichier|fichiers|code|app\s+py|readme|commit|commits|branche|branches|pull request|bug|requirements)\b",
+            n_txt,
+        ))
+        demande_config = bool(re.search(r"\b(comment configurer|comment creer un token|cest quoi ssh|tutoriel)\b", n_txt))
+        refus_ssh_repo = bool(re.search(r"\b(cle ssh|clef ssh|ssh|nom du repo|nom du depot|fourni\w*\s+.*token|besoin\s+.*token|acces au depot|pas acces)\b", n_rep))
+        est_demande_ecriture = bool(re.search(r"\b(modifie|corrige|cree|ajoute|supprime|commit|branche|pull request|pousse|push|ecris|remplace)\b", n_txt))
+        _, _gh_r_cfg, _ = _github_config()
+        if parle_de_github and refus_ssh_repo and not demande_config and (
+            github_est_configure() or (not est_demande_ecriture and _peut_lire_local(_gh_r_cfg))
+        ):
+            action = "mission"
+            d["mission"] = texte
+            d["agent"] = choisir_agent(texte)
+            reponse = "Je regarde directement dans le dépôt GitHub (aucune clé SSH n'est nécessaire)."
+
     if reponse:
         envoyer(reponse)
         retenir(chat_id, "assistant", reponse)
@@ -3030,7 +4195,7 @@ def converser(chat_id, texte, envoyer, voix=False):
         ordre = consigne + f"\n\n(Message d'origine du patron : {texte})" + (f"\n\nContexte récent :\n{contexte}" if contexte else "")
         envoyer(f"🔧 Je confie ça {NOMS_AGENTS.get(agent, 'à toute l’équipe')}. Je te donne des nouvelles en route.")
         suivre_mission(ordre, agent, envoyer, lambda sortie: _conclure_mission(chat_id, sortie, envoyer, voix))
-    elif action in ("ventes", "produits", "commentaires", "visibilite", "prospects"):
+    elif action in ("ventes", "produits", "commentaires", "visibilite", "prospects", "github"):
         try:
             if action == "ventes":
                 res = resume_ventes(str(d.get("periode") or "30j"))
@@ -3040,6 +4205,13 @@ def converser(chat_id, texte, envoyer, voix=False):
                 res = preparer_reponses(5)
             elif action == "visibilite":
                 res = audit_visibilite()
+            elif action == "github":
+                diag = diagnostic_github()
+                if diag.startswith(("✅", "⚠️")):
+                    liste = github_lister_fichiers()
+                    res = diag + (f"\n\n{liste}" if liste and not liste.startswith(("Erreur", "Introuvable")) else "")
+                else:
+                    res = diag
             else:
                 n = len(charger_prospects())
                 if n:
@@ -3179,7 +4351,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Salut ! Parle-moi normalement, comme à un collègue : une question, une idée, un ordre, même un message vocal. "
         "Je te réponds, et je lance l'équipe quand il faut produire quelque chose. Rien ne part sur tes comptes sans ton accord.\n\n"
-        "Raccourcis si tu préfères : /ventes, /produits, /commentaires, /prospects, /visibilite."
+        "Raccourcis si tu préfères : /ventes, /produits, /commentaires, /prospects, /visibilite, /github."
     )
 
 
@@ -3284,6 +4456,25 @@ async def ignorer_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Commentaire ignoré." if item else "ID inconnu ou déjà traité.")
 
 
+async def github_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    cible = " ".join(context.args).strip() if context.args else ""
+    try:
+        if cible:
+            res = await asyncio.to_thread(github_lire_fichier, cible)
+        else:
+            diag = await asyncio.to_thread(diagnostic_github)
+            if diag.startswith(("✅", "⚠️")):
+                liste = await asyncio.to_thread(github_lister_fichiers)
+                res = f"{diag}\n\n{liste}" if liste and not liste.startswith(("Erreur", "Introuvable")) else diag
+            else:
+                res = diag
+    except Exception as e:
+        res = f"GitHub : {_masquer(e)}"
+    await update.message.reply_text(res[:4000])
+
+
 async def avec_saisie(update: Update, context: ContextTypes.DEFAULT_TYPE, fonction, *args):
     """Exécute `fonction` dans un fil séparé en affichant « écrit... » dans Telegram pendant ce temps."""
     arret = asyncio.Event()
@@ -3355,11 +4546,15 @@ ETAT_BOT = get_etat_bot()
 
 
 def _masquer(texte):
-    """Cache le token Telegram dans n'importe quel message d'erreur."""
+    """Cache les tokens sensibles (Telegram, GitHub) dans n'importe quel message d'erreur."""
     t = str(texte)
-    if TELEGRAM_TOKEN:
-        t = t.replace(TELEGRAM_TOKEN, "***")
-    return re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot***", t)
+    gh_dyn = _chercher_secret_multi(_GITHUB_TOKEN_KEYS, ("github", "git"), _GITHUB_TOKEN_SUBKEYS)
+    for tok in (TELEGRAM_TOKEN, GITHUB_TOKEN, gh_dyn):
+        if tok and len(tok) >= 4:
+            t = t.replace(tok, "***")
+    t = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot***", t)
+    t = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b", "gh***", t)
+    return t
 
 
 def explication_telegram(detail):
@@ -3442,7 +4637,7 @@ def construire_application():
         ("start", start), ("id", id_cmd), ("valider", valider), ("refuser", refuser),
         ("ventes", ventes_cmd), ("produits", produits_cmd), ("prospects", prospects_cmd),
         ("visibilite", visibilite_cmd), ("commentaires", commentaires_cmd),
-        ("repondre", repondre_cmd), ("ignorer", ignorer_cmd),
+        ("repondre", repondre_cmd), ("ignorer", ignorer_cmd), ("github", github_cmd),
     ):
         app.add_handler(CommandHandler(nom, fonction))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
@@ -3572,6 +4767,7 @@ with st.sidebar:
     for libelle_c, ok_c in (
         ("IA (Groq)", _a_secret("GROQ_API_KEY")),
         ("Telegram (bot)", bool(TELEGRAM_TOKEN)),
+        ("GitHub", github_est_configure()),
         ("YouTube", _a_secret("YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN")),
         ("TikTok", _a_secret("TIKTOK_ACCESS_TOKEN") or _a_secret("TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "TIKTOK_REFRESH_TOKEN")),
         ("Chariow", _a_secret("CHARIOW_API_KEY")),
@@ -3961,12 +5157,61 @@ with t_conn:
             st.error(f"Suggestions indisponibles : {_masquer(e)}")
         st.text("Description générée (exemple) :\n" + preparer_metadonnees_youtube(sujet_h, "Description d'exemple.", "")["description"])
 
+    st.subheader("🐙 GitHub (accès des agents au dépôt)")
+    st.caption(
+        "Connexion HTTPS par token via PyGithub (aucune clé SSH nécessaire). "
+        "Tous les agents peuvent lister, lire, chercher et voir les commits/branches du dépôt. "
+        "Le Codeur peut en plus créer, modifier ou supprimer des fichiers, créer des branches et ouvrir des pull requests."
+    )
+    _, _gh_repo_aff, _gh_branche_aff = _github_config()
+    _gh_auto = not _repo_depuis_secret() and bool(_gh_repo_aff)
+    if github_est_configure():
+        try:
+            _gh_repo_label = _normaliser_nom_repo(_gh_repo_aff)
+        except ValueError:
+            _gh_repo_label = _masquer(_gh_repo_aff)
+        st.write(
+            f"Dépôt configuré : **{_gh_repo_label}**"
+            + (" *(auto-détecté)*" if _gh_auto else "")
+            + (f" · branche : **{_gh_branche_aff}**" if _gh_branche_aff else " · branche par défaut")
+            + (" · **lecture seule**" if _github_lecture_seule() else " · lecture + écriture (Codeur)")
+        )
+    else:
+        _gh_hint = f" (dépôt auto-détecté : `{_gh_repo_aff}`)" if _gh_repo_aff else ""
+        st.info(
+            f"Ajoute `GITHUB_TOKEN` (et `REPO_NAME` si besoin{_gh_hint}) dans les secrets Streamlit, puis fais Reboot app. "
+            "Aucune clé SSH n'est nécessaire — la lecture locale des fichiers est déjà active."
+        )
+    g1, g2, g3 = st.columns(3)
+    with g1:
+        if st.button("Tester la connexion GitHub", key="btn_test_gh"):
+            with st.spinner("Vérification..."):
+                st.session_state["diag_gh"] = diagnostic_github()
+    with g2:
+        if st.button("Lister les fichiers", key="btn_list_gh"):
+            with st.spinner("Lecture de l'arborescence..."):
+                st.session_state["diag_gh"] = github_lister_fichiers(recursif=True)
+    with g3:
+        if st.button("Branches et commits", key="btn_hist_gh"):
+            with st.spinner("Lecture de l'historique..."):
+                st.session_state["diag_gh"] = github_historique(10)
+    if st.session_state.get("diag_gh"):
+        st.text(st.session_state["diag_gh"])
+    chemin_gh_apercu = st.text_input("Aperçu d'un fichier du dépôt", placeholder="ex. README.md", key="gh_apercu_chemin")
+    if st.button("Lire ce fichier", key="btn_lire_gh") and chemin_gh_apercu.strip():
+        with st.spinner("Lecture..."):
+            st.code(github_lire_fichier(chemin_gh_apercu.strip()), language="text")
+
     st.subheader("🔑 Réglages utiles (secrets Streamlit)")
     st.code(
-        'YT_PRIVACY = "public"          # ou "private" / "unlisted"\n'
-        'YT_CONTENU_IA = "non"          # "oui" si contenu IA réaliste\n'
-        'LLM_AGENTS = "groq"            # "mix" = Groq + Gemini + OpenRouter\n'
-        'REPONSE_VOCALE = "voix"        # "toujours" ou "non"\n'
+        'GITHUB_TOKEN = "ghp_..."              # token GitHub (droit Contents: Read and write ou scope repo)\n'
+        'REPO_NAME = "proprietaire/mon-depot"  # format owner/repo (ou URL complète du dépôt)\n'
+        'GITHUB_BRANCH = ""                    # optionnel : branche cible (sinon branche par défaut)\n'
+        'GITHUB_LECTURE_SEULE = "non"          # "oui" pour bloquer toute écriture des agents\n'
+        'YT_PRIVACY = "public"                 # ou "private" / "unlisted"\n'
+        'YT_CONTENU_IA = "non"                 # "oui" si contenu IA réaliste\n'
+        'LLM_AGENTS = "groq"                   # "mix" = Groq + Gemini + OpenRouter\n'
+        'REPONSE_VOCALE = "voix"               # "toujours" ou "non"\n'
         'NOM_ASSISTANT = "Nova"\n',
         language="toml",
     )
