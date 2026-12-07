@@ -2568,6 +2568,28 @@ def creer_logiciel(nom: str, code: str, extension: str = "html") -> str:
         return f"Logiciel enregistré : {chemin} ({livrer(chemin, f'🧩 {nom}')})"
     except Exception as e:
         return f"Échec de l'enregistrement : {e}"
+def get_repo():
+    g = Github(st.secrets["GITHUB_TOKEN"])
+    return g.get_repo(st.secrets["REPO_NAME"])
+
+@tool("Lire un fichier GitHub")
+def lire_fichier(chemin_fichier: str) -> str:
+    """Lit le contenu d'un fichier sur le dépôt GitHub."""
+    repo = get_repo()
+    return repo.get_contents(chemin_fichier).decoded_content.decode("utf-8")
+
+@tool("Modifier ou créer un fichier GitHub")
+def ecrire_fichier(chemin_fichier: str, nouveau_contenu: str, message_commit: str) -> str:
+    """Modifie un fichier existant ou en crée un nouveau sur GitHub."""
+    repo = get_repo()
+    try:
+        fichier = repo.get_contents(chemin_fichier)
+        repo.update_file(fichier.path, message_commit, nouveau_contenu, fichier.sha)
+        return f"Succès : {chemin_fichier} a été mis à jour."
+    except Exception:
+        repo.create_file(chemin_fichier, message_commit, nouveau_contenu)
+        return f"Succès : {chemin_fichier} a été créé."
+
 
 
 # =====================================================
@@ -2617,7 +2639,8 @@ def creer_agents():
         backstory=f"Tu produis les fichiers vidéo à partir des scripts. {REGLE_STRICTE}",
         llm=_llm_agent("gemini", 0.1),
         verbose=True,
-        tools=[creer_video, creer_ebook_3d, creer_ebook_tous_formats, creer_pack_affinity_outil, creer_video_et_ebook, creer_logiciel, proposer_publication, idees_hashtags_outil, consulter_fiche_outil, demander_outil_manquant],
+        tools=[creer_video, creer_ebook_3d, creer_ebook_tous_formats, creer_pack_affinity_outil, creer_video_et_ebook, creer_logiciel, proposer_publication, idees_hashtags_outil, consulter_fiche_outil, demander_outil_manquant , lire_fichier, ecrire_fichier],
+
     )
     prospecteur = Agent(
         role="Prospecteur B2B",
