@@ -1,0 +1,25 @@
+name: Keep Streamlit App Alive
+
+on:
+  schedule:
+    # Ping toutes les 6 heures pour éviter la mise en veille après 12h (Module 6 du guide)
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Vérifier et réveiller l'application Streamlit
+        env:
+          APP_URL: ${{ secrets.STREAMLIT_APP_URL }}
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "Secret STREAMLIT_APP_URL non défini : ajoute-le dans Settings > Secrets and variables > Actions."
+            exit 0
+          fi
+          code=$(curl -sS -L -o /dev/null -w "%{http_code}" --max-time 45 "$APP_URL" || echo "000")
+          echo "Ping $APP_URL -> HTTP $code"
+          if [ "$code" -lt 200 ] || [ "$code" -ge 400 ]; then
+            echo "Avertissement : réponse inattendue ($code)."
+          fi

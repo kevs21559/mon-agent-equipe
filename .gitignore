@@ -1,0 +1,28 @@
+# Secrets — ne JAMAIS pousser sur GitHub !
+.streamlit/secrets.toml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Bases de données locales et artefacts temporaires
+*.db
+*.sqlite
+*.sqlite3
+memoire_chat.json
+crewai_memory/
+dist/
+build/
+.DS_Store

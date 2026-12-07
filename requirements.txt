@@ -12,6 +12,10 @@ python-docx
 edge-tts
 gTTS
 ddgs
+yt-dlp
 google-api-python-client
 google-auth
 PyGithub
+# Optionnels (VPS / local) :
+# auto-editor
+# crewai-tools
