@@ -19,6 +19,9 @@ import textwrap
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
+import streamlit as st
+from github import Github
+from crewai.tools import tool
 
 # Évite la télémétrie et les questions interactives de CrewAI (elles peuvent bloquer un programme sans écran)
 for _nom, _val in (("CREWAI_DISABLE_TELEMETRY", "true"), ("OTEL_SDK_DISABLED", "true"), ("CREWAI_TRACING_ENABLED", "false")):
