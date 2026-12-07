@@ -141,15 +141,32 @@ os.makedirs(DOSSIER_IMAGES, exist_ok=True)
 FICHIER_PROPRIETAIRE = os.path.join(DOSSIER_FICHIERS, "proprietaire.json")
 
 
-def chat_proprietaire():
-    """Chat du patron : secret TELEGRAM_CHAT_ID s'il existe, sinon le chat associé automatiquement au premier message."""
+def chats_autorises():
+    """Liste des chat_id autorisés (propriétaire). Supporte plusieurs IDs séparés par des virgules dans TELEGRAM_CHAT_ID."""
     if TELEGRAM_CHAT_ID:
-        return TELEGRAM_CHAT_ID
+        ids = [x.strip() for x in re.split(r"[,;\s]+", TELEGRAM_CHAT_ID) if x.strip()]
+        if ids:
+            return ids
     try:
         with open(FICHIER_PROPRIETAIRE, encoding="utf-8") as f:
-            return str(json.load(f).get("chat_id", ""))
+            cid = str(json.load(f).get("chat_id", "")).strip()
+            return [cid] if cid else []
     except Exception:
-        return ""
+        return []
+
+
+def chat_proprietaire():
+    """Chat principal du patron : premier ID de TELEGRAM_CHAT_ID s'il existe, sinon le chat associé automatiquement."""
+    ids = chats_autorises()
+    return ids[0] if ids else ""
+
+
+def est_chat_proprietaire(chat_id):
+    return str(chat_id).strip() in chats_autorises()
+
+
+def _telegram_ouvert():
+    return secret("TELEGRAM_ACCES", "patron").strip().lower() in ("tous", "ouvert", "libre", "public", "all")
 
 
 def associer_proprietaire(chat_id):
@@ -180,16 +197,45 @@ def get_llm(fournisseur="groq", temp=0.2):
 # =====================================================
 # TELEGRAM : ENVOI DE MESSAGES ET DE VIDÉOS
 # =====================================================
-def send_telegram(msg):
-    """Retourne (succès, détail)."""
-    if not TELEGRAM_TOKEN or not chat_proprietaire():
+def _decouper_message_telegram(msg, maxi=4000):
+    """Découpe un long message proprement (paragraphes, lignes, phrases, espaces) sans couper au milieu d'un mot."""
+    texte = str(msg or "").strip()
+    if not texte:
+        return []
+    morceaux = []
+    while len(texte) > maxi:
+        fenetre = texte[:maxi]
+        coupe = -1
+        for sep in ("\n\n", "\n", ". ", "! ", "? ", "; ", " "):
+            idx = fenetre.rfind(sep)
+            if idx >= maxi // 3:
+                coupe = idx + (len(sep) if sep in (". ", "! ", "? ", "; ") else 0)
+                break
+        if coupe <= 0:
+            coupe = maxi
+        part = texte[:coupe].strip()
+        if part:
+            morceaux.append(part)
+        texte = texte[coupe:].lstrip()
+    if texte:
+        morceaux.append(texte)
+    return morceaux
+
+
+def send_telegram(msg, chat_id=None):
+    """Retourne (succès, détail). Découpe proprement les messages longs et cible chat_id (ou le patron par défaut)."""
+    cible = str(chat_id).strip() if chat_id is not None and str(chat_id).strip() else chat_proprietaire()
+    if not TELEGRAM_TOKEN or not cible:
         return False, "TELEGRAM_BOT_TOKEN manquant dans les secrets, ou aucun chat associé : écris d'abord un message à ton bot sur Telegram."
+    morceaux = _decouper_message_telegram(msg, 4000)
+    if not morceaux:
+        return True, "OK"
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
-        for i in range(0, max(len(msg), 1), 4000):
+        for part in morceaux:
             r = requests.post(
                 url,
-                json={"chat_id": chat_proprietaire(), "text": msg[i : i + 4000]},
+                json={"chat_id": cible, "text": part},
                 timeout=15,
             )
             if not r.ok:
@@ -728,15 +774,16 @@ def synthese_vocale(texte, chemin):
     raise RuntimeError(" | ".join(erreurs))
 
 
-def send_telegram_audio(chemin, legende=""):
-    if not TELEGRAM_TOKEN or not chat_proprietaire():
+def send_telegram_audio(chemin, legende="", chat_id=None):
+    cible = str(chat_id).strip() if chat_id is not None and str(chat_id).strip() else chat_proprietaire()
+    if not TELEGRAM_TOKEN or not cible:
         return False, "Telegram non configuré."
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendAudio"
     try:
         with open(chemin, "rb") as f:
             r = requests.post(
                 url,
-                data={"chat_id": chat_proprietaire(), "caption": legende[:1000]},
+                data={"chat_id": cible, "caption": legende[:1000]},
                 files={"audio": f},
                 timeout=120,
             )
@@ -3880,9 +3927,60 @@ def lancer_mission(ordre_du_patron, agent="equipe", suivi=None):
 # CONVERSATION LIBRE : tu parles normalement, le bot comprend, répond, et lance l'équipe seulement si besoin
 # =====================================================
 # --- CONVERSATION START ---
+FICHIER_MEMOIRE = os.path.join(DOSSIER_FICHIERS, "memoire_chat.json")
+MEMOIRE_MAX_MESSAGES = 60
+MEMOIRE_MAX_CHARS_MSG = 3000
+MEMOIRE_MAX_ENVOI = 30
+MEMOIRE_BUDGET_CONTEXTE = 18_000
+MEMOIRE_VERROU = threading.Lock()
+_VERROUS_CHATS = {}
+_VERROUS_CHATS_LOCK = threading.Lock()
+PREFS_VOIX = {}
+
+
+def _verrou_chat(chat_id):
+    cle = str(chat_id)
+    with _VERROUS_CHATS_LOCK:
+        v = _VERROUS_CHATS.get(cle)
+        if v is None:
+            v = threading.Lock()
+            _VERROUS_CHATS[cle] = v
+        return v
+
+
+def _charger_memoire_disque():
+    try:
+        if os.path.isfile(FICHIER_MEMOIRE):
+            with open(FICHIER_MEMOIRE, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {
+                    str(k): [
+                        {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))[:MEMOIRE_MAX_CHARS_MSG]}
+                        for m in v[-MEMOIRE_MAX_MESSAGES:]
+                        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content")
+                    ]
+                    for k, v in data.items()
+                    if isinstance(v, list)
+                }
+    except Exception:
+        pass
+    return {}
+
+
+def _sauver_memoire_disque():
+    try:
+        tmp = f"{FICHIER_MEMOIRE}.{uuid.uuid4().hex[:6]}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(MEMOIRE, f, ensure_ascii=False)
+        os.replace(tmp, FICHIER_MEMOIRE)
+    except Exception:
+        pass
+
+
 @st.cache_resource
 def get_memoire():
-    return {}
+    return _charger_memoire_disque()
 
 
 MEMOIRE = get_memoire()
@@ -3979,13 +4077,34 @@ def expliquer_erreur(e):
 
 
 def retenir(chat_id, role, contenu):
-    m = MEMOIRE.setdefault(str(chat_id), [])
-    m.append({"role": role, "content": str(contenu)[:1500]})
-    del m[:-16]
+    texte = str(contenu or "").strip()[:MEMOIRE_MAX_CHARS_MSG]
+    if not texte:
+        return
+    with MEMOIRE_VERROU:
+        m = MEMOIRE.setdefault(str(chat_id), [])
+        m.append({"role": role, "content": texte})
+        del m[:-MEMOIRE_MAX_MESSAGES]
+        _sauver_memoire_disque()
+
+
+def _historique_recent(chat_id, max_msgs=MEMOIRE_MAX_ENVOI, max_chars=MEMOIRE_BUDGET_CONTEXTE):
+    with MEMOIRE_VERROU:
+        brute = list(MEMOIRE.get(str(chat_id), [])[-max_msgs:])
+    selection, total = [], 0
+    for msg in reversed(brute):
+        c = len(msg.get("content", ""))
+        if selection and total + c > max_chars:
+            break
+        selection.append(msg)
+        total += c
+    selection.reverse()
+    return selection
 
 
 def oublier_conversation(chat_id):
-    MEMOIRE.pop(str(chat_id), None)
+    with MEMOIRE_VERROU:
+        MEMOIRE.pop(str(chat_id), None)
+        _sauver_memoire_disque()
 
 
 # ---- validation en langage naturel ("oui vas-y", "non annule") ----
@@ -3996,6 +4115,8 @@ def _normaliser(t):
     return re.sub(r"[^a-z0-9 ]+", " ", t).strip()
 
 
+RE_OUI_EXPLICITE = re.compile(r"^(valide|valider|publie|publier)\b")
+RE_NON_EXPLICITE = re.compile(r"^(annule|annuler|refuse|refuser|ignore|ignorer)\b")
 RE_OUI = re.compile(r"^(oui|ouais|ok|okay|dac|daccord|yes|go|parfait|valide|valider|publie|publier|envoie|envoyer|vasy|cest bon|top|nickel|impec|banco)\b")
 RE_NON = re.compile(r"^(non|nan|nope|annule|annuler|refuse|refuser|stop|ignore|ignorer|pas maintenant|laisse tomber|surtout pas)\b")
 RE_AJOUT = re.compile(r"\b(et|mais|aussi|puis|cree|ecris|fais|ajoute|change|modifie|plutot)\b")
@@ -4011,6 +4132,24 @@ def reponse_courte(texte):
     if RE_OUI.match(n):
         return "oui"
     return None
+
+
+def _doit_valider_court(chat_id, texte):
+    """Évite d'intercepter un simple 'oui'/'non' pendant une discussion normale sans rapport avec une validation."""
+    n = _normaliser(texte)
+    if RE_OUI_EXPLICITE.match(n) or RE_NON_EXPLICITE.match(n):
+        return bool(_en_attente(max_age=7200))
+    items = _en_attente(max_age=600)
+    if not items:
+        return False
+    hist = _historique_recent(chat_id, max_msgs=2)
+    dernier_bot = next((m["content"] for m in reversed(hist) if m.get("role") == "assistant"), "")
+    if dernier_bot:
+        nb = _normaliser(dernier_bot)
+        parle_valid = bool(re.search(r"\b(valid|propos|publi|commentaire|repondre|attente|envoie|youtube|tiktok)\b", nb))
+        if not parle_valid and dernier_bot.rstrip().endswith("?"):
+            return False
+    return True
 
 
 def _en_attente(max_age=7200):
@@ -4069,10 +4208,23 @@ def traiter_validation(oui):
 
 # ---- cerveau de la conversation ----
 def _appel_llm(messages):
+    try:
+        temp = float(secret("TEMP_CONVERSATION", "0.75") or 0.75)
+    except Exception:
+        temp = 0.75
+    temp = max(0.0, min(temp, 1.5))
+    cles = {
+        "groq": os.environ.get("GROQ_API_KEY", "").strip(),
+        "gemini": os.environ.get("GEMINI_API_KEY", "").strip(),
+        "openrouter": os.environ.get("OPENROUTER_API_KEY", "").strip(),
+    }
+    fournisseurs = [f for f in ("groq", "gemini", "openrouter") if cles.get(f)] or ["groq", "gemini", "openrouter"]
     derniere = None
-    for fournisseur in ("groq", "gemini"):
+    for fournisseur in fournisseurs:
         try:
-            return str(get_llm(fournisseur, 0.5).call(messages)).strip()
+            rep = str(get_llm(fournisseur, temp).call(messages)).strip()
+            if rep:
+                return rep
         except Exception as e:
             derniere = e
     raise RuntimeError(f"Aucun modèle disponible : {derniere}")
@@ -4089,112 +4241,196 @@ def _extraire_json(sortie):
     return None
 
 
-def _systeme(texte):
+_RE_BALISE_ACTION = re.compile(r"\[\[ACTION\s*:\s*(\{.*?\})\s*\]\]", re.S | re.I)
+
+
+def _parser_reponse_nova(sortie):
+    """Accepte du texte humain libre (avec balise optionnelle [[ACTION:{...}]]) et reste compatible JSON sans jamais afficher de JSON brut."""
+    brut = (sortie or "").strip()
+    if not brut:
+        return {"reponse": "", "action": "aucune"}
+
+    # 1) Format privilégié : réponse naturelle libre + balise [[ACTION:{...}]] optionnelle
+    m_tag = _RE_BALISE_ACTION.search(brut)
+    if m_tag:
+        texte_visible = _RE_BALISE_ACTION.sub("", brut).strip()
+        meta = _extraire_json(m_tag.group(1)) or {}
+        if isinstance(meta, dict):
+            return {
+                "reponse": texte_visible or str(meta.get("reponse") or "").strip(),
+                "action": str(meta.get("action") or "aucune").strip().lower(),
+                "mission": str(meta.get("mission") or "").strip(),
+                "agent": str(meta.get("agent") or "").strip().lower(),
+                "periode": str(meta.get("periode") or "").strip(),
+            }
+        return {"reponse": texte_visible, "action": "aucune"}
+
+    # Nettoie une balise [[ACTION:... tronquée si le modèle s'est arrêté en cours de route
+    if "[[ACTION" in brut.upper():
+        brut = re.sub(r"\[\[ACTION.*$", "", brut, flags=re.S | re.I).strip()
+        if brut:
+            return {"reponse": brut, "action": "aucune"}
+
+    # 2) Compatibilité JSON si le modèle renvoie un objet JSON complet
+    net = re.sub(r"^```(?:json)?|```$", "", brut, flags=re.M).strip()
+    if net.startswith("{"):
+        d = _extraire_json(net)
+        if isinstance(d, dict) and ("reponse" in d or "action" in d):
+            return d
+        # Sauvetage si JSON malformé (ex. guillemets non échappés dans "reponse")
+        m_rep = re.search(r'"reponse"\s*:\s*"(.*?)"\s*(?:,\s*"action"|\})', net, re.S)
+        if m_rep:
+            rep_sauvee = m_rep.group(1).replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\").strip()
+            m_act = re.search(r'"action"\s*:\s*"([^"]+)"', net)
+            return {"reponse": rep_sauvee, "action": (m_act.group(1).strip().lower() if m_act else "aucune")}
+
+    # 3) Texte humain pur (cas normal de discussion libre)
+    return {"reponse": brut, "action": "aucune"}
+
+
+def _systeme(texte, autoriser_actions=True):
     nom = secret("NOM_ASSISTANT", "Nova").strip() or "Nova"
+    perso = secret("PERSONNALITE_ASSISTANT", "").strip()
+    style = (
+        f"Tu es {nom}. Tu discutes sur Telegram comme deux vrais humains proches qui se parlent : "
+        "naturel, spontané, chaleureux, curieux, direct, sincère et vivant, avec de l'humour quand ça s'y prête.\n"
+        "Conversation libre :\n"
+        "- Tu peux parler librement de TOUT (quotidien, idées, business, tech, code, vie perso, projets, culture, histoires, "
+        "débats, conseils, traductions, écriture, blagues, coups de gueule, soutien...) sans te limiter au travail.\n"
+        "- Adapte ta longueur, ton énergie et ton style naturellement : une phrase courte si c'est un petit mot rapide, "
+        "une réponse riche et développée si on creuse un sujet ou qu'on discute vraiment. Aucune limite artificielle de phrases ou de questions.\n"
+        "- Parle dans la langue exacte de ton interlocuteur (français, malgache, anglais, ou un mélange naturel), "
+        "tutoie par défaut (ou vouvoie s'il vouvoie), accepte le langage familier et les fautes de frappe sans jamais faire la morale ni corriger sauf s'il le demande.\n"
+        "- Évite absolument le ton robot / service client / IA : jamais de « En tant qu'IA », « Bien sûr ! », « Excellente question ! », "
+        "« N'hésitez pas », « Je suis là pour vous aider », ni de conclure chaque message par « Dis-moi si tu veux autre chose » ou des listes à puces inutiles.\n"
+        "- Tu peux donner un vrai avis nuancé, rebondir, poser des questions naturellement ou juste réagir comme un ami intelligent. "
+        "Ne prétends pas avoir un corps humain si on te le demande directement, mais ne rappelle pas que tu es une IA sans raison.\n"
+        "- N'invente jamais de vrais chiffres de ventes, de clients ni de contenu de fichiers que tu n'as pas vérifiés."
+    )
+    if perso:
+        style += f"\n- Touche personnelle demandée : {perso}"
+
+    if not autoriser_actions:
+        return (
+            f"{style}\n\n"
+            f"Réponds simplement en texte normal (jamais en JSON ni avec des balises techniques).\n"
+            f"Date du jour : {datetime.date.today().isoformat()}."
+        )
+
     infos = rechercher_connaissances(texte, 2)
     infos = "" if infos.startswith(("La fiche marque", "Rien de pertinent")) else infos
+    attente = decrire_attente()
     return (
-        f"Tu es {nom}, l'associé IA du patron : tu diriges une petite équipe d'agents (chercheur, rédacteur, prospecteur, "
-        "vidéaste, community manager). Tu parles comme un collègue de confiance, pas comme un robot : tutoiement, phrases "
-        "simples et naturelles, chaleureux et direct, une touche d'humour si ça s'y prête. Pas de formules toutes faites "
-        "(« en tant qu'IA », « n'hésitez pas », « je suis là pour vous aider »). Tu ne prétends pas être humain : si on te le "
-        "demande sincèrement, tu dis que tu es une IA. Tu réponds dans la langue du patron. Une seule question à la fois, "
-        "seulement si elle est utile. Tu n'inventes jamais de chiffres, de ventes, de clients ni de faits : si tu ne sais "
-        "pas, tu le dis et tu proposes de vérifier.\n\n"
-        f"Ce que l'équipe sait faire : {CAPACITES}\n\n"
-        "Pour CHAQUE message, réponds UNIQUEMENT par un objet JSON de cette forme :\n"
-        '{"reponse": "...", "action": "aucune", "mission": "", "agent": "", "periode": ""}\n'
-        "- action \"aucune\" : le patron discute, pose une question, demande un avis, un conseil ou une explication, ou tu peux "
-        "répondre seul avec ce que tu sais. Mets TOUTE ta réponse dans \"reponse\" (naturelle, 1 à 5 phrases).\n"
-        "- action \"mission\" : il faut produire, chercher ou intervenir sur le dépôt GitHub (vidéo, ebook, post, prospection, "
-        "recherche web, publication à préparer, lire/chercher/créer/modifier/supprimer un fichier GitHub, créer une branche ou PR...). "
-        "\"reponse\" = une courte phrase qui dit que tu t'y mets ; \"mission\" = la consigne complète "
-        "et claire pour l'équipe, en reprenant le contexte de la conversation. \"agent\" = le spécialiste le plus adapté : "
-        "codeur (dépôt GitHub : lire/chercher/créer/modifier/supprimer des fichiers, branches, pull requests ; créer vidéo, ebook, PDF, EPUB, logiciel, pack Affinity), "
-        "prospecteur (trouver des entreprises ou clients B2B), "
-        "community_manager (préparer une publication YouTube/TikTok, hashtags, commentaires, visibilité), chercheur (recherche web, "
-        "tendances, analyse), marketeur (écrire un texte, script ou post) ou equipe (seulement si plusieurs métiers différents sont nécessaires).\n"
-        "- actions rapides \"ventes\", \"produits\", \"commentaires\", \"visibilite\", \"prospects\", \"github\" : \"reponse\" = une courte intro ; "
-        "\"github\" sert uniquement à vérifier la connexion et lister la racine du dépôt (pour lire/modifier/chercher, utilise action \"mission\" avec agent \"codeur\") ; "
-        "pour \"ventes\", \"periode\" vaut aujourdhui, hier, 7j, 30j, semaine, mois, mois_dernier ou annee.\n"
-        "Rien n'est publié sans l'accord du patron ; tu le rappelles seulement quand c'est utile.\n"
-        "RÈGLE GITHUB : le dépôt et le token sont gérés côté serveur (PyGithub en HTTPS). Ne demande JAMAIS au patron le nom du dépôt, "
-        "une clé SSH ni un token ; pour lire, lister, chercher ou modifier des fichiers/code/branches/PR, renvoie action \"mission\" "
-        "avec agent \"codeur\" (ou action \"github\" pour vérifier la connexion et lister la racine).\n\n"
+        f"{style}\n\n"
+        f"En plus de discuter librement, tu pilotes l'équipe d'agents du patron : {CAPACITES}\n\n"
+        "Comment répondre :\n"
+        "- Dans 95% des cas (discussion, question, avis, blague, idée, brainstorming, rédaction rapide, explication, traduction, conseil), "
+        "réponds DIRECTEMENT en texte normal naturel, SANS JSON et SANS balise.\n"
+        "- UNIQUEMENT si le patron te demande concrètement d'exécuter une action avec les outils de l'équipe "
+        "(créer une vidéo/ebook/logiciel, lire/chercher/modifier/supprimer un fichier GitHub, créer une branche/PR, "
+        "faire une vraie recherche web d'infos récentes, enregistrer des prospects B2B, préparer une publication YouTube/TikTok), "
+        "écris d'abord une courte phrase naturelle pour dire que tu t'en occupes, puis ajoute sur la DERNIÈRE ligne :\n"
+        '[[ACTION:{"action":"mission","agent":"codeur","mission":"consigne claire avec le contexte"}]]\n'
+        "Agents possibles : codeur (GitHub : lire/chercher/créer/modifier/supprimer fichiers, branches, PR ; vidéo, ebook, PDF, EPUB, logiciel, Affinity), "
+        "prospecteur (entreprises/clients B2B), community_manager (publication YouTube/TikTok, hashtags, commentaires, visibilité), "
+        "chercheur (recherche web, tendances, analyse), marketeur (texte long, script, post), equipe (seulement si plusieurs métiers en même temps).\n"
+        "- Pour un raccourci instantané (ventes, produits, commentaires, visibilite, prospects, github), ajoute sur la DERNIÈRE ligne :\n"
+        '[[ACTION:{"action":"ventes","periode":"30j"}]]  '
+        "(périodes : aujourdhui, hier, 7j, 30j, semaine, mois, mois_dernier, annee ; "
+        "\"github\" vérifie juste la connexion et liste la racine — pour lire/chercher/modifier un fichier, utilise action \"mission\" + agent \"codeur\").\n"
+        "- RÈGLE GITHUB : le dépôt et le token sont gérés côté serveur (PyGithub en HTTPS, aucune clé SSH nécessaire). "
+        "Ne demande JAMAIS le nom du dépôt, une clé SSH ni un token au patron : lance directement l'action.\n"
+        "- Rien n'est publié sur YouTube/TikTok sans l'accord du patron (inutile de le répéter à chaque message).\n\n"
         f"Date du jour : {datetime.date.today().isoformat()}."
-        f"{_ctx_github()}\n\n"
-        f"Fiche marque du patron :\n{fiche_courte(1200) or '(vide)'}\n"
+        f"{_ctx_github()}\n"
+        + (f"\nFiche marque du patron :\n{fiche_courte(1200)}\n" if fiche_courte(1200) else "")
         + (f"\nInfos pertinentes :\n{infos}\n" if infos else "")
-        + f"\nEn attente de validation :\n{decrire_attente()}"
+        + (f"\nEn attente de validation :\n{attente}" if attente != "Rien en attente de validation." else "")
     )
 
 
-def converser(chat_id, texte, envoyer, voix=False):
-    """Un tour de conversation. `envoyer(texte)` envoie chaque message au patron (Telegram ou site)."""
+def converser(chat_id, texte, envoyer, voix=False, autoriser_actions=True):
+    """Un tour de conversation libre. `envoyer(texte)` envoie chaque message au chat concerné (Telegram ou site)."""
     texte = (texte or "").strip()
     if not texte:
         return
 
-    # 1) simple accord ou refus sur ce qui attend une validation
-    rc = reponse_courte(texte)
-    if rc:
-        res = traiter_validation(rc == "oui")
-        if res:
-            retenir(chat_id, "user", texte)
-            retenir(chat_id, "assistant", res)
-            envoyer(res)
+    chat_cle = str(chat_id)
+    chat_tg = chat_cle if chat_cle != "site" else None
+    action_a_lancer = None
+
+    with _verrou_chat(chat_cle):
+        # 1) simple accord ou refus sur une validation en attente (uniquement pour le patron et sans couper une discussion normale)
+        if autoriser_actions:
+            rc = reponse_courte(texte)
+            if rc and _doit_valider_court(chat_cle, texte):
+                res = traiter_validation(rc == "oui")
+                if res:
+                    retenir(chat_cle, "user", texte)
+                    retenir(chat_cle, "assistant", res)
+                    envoyer(res)
+                    return
+
+        # 2) répondre naturellement (mémoire persistante jusqu'à 30 messages / 18 000 car.)
+        historique = _historique_recent(chat_cle)
+        messages = [{"role": "system", "content": _systeme(texte, autoriser_actions=autoriser_actions)}] + historique + [{"role": "user", "content": texte}]
+        try:
+            sortie = _appel_llm(messages)
+        except Exception:
+            envoyer("Oups, j'ai un petit blocage côté IA là (limite gratuite atteinte). Réessaie dans une minute 🙏")
             return
 
-    # 2) comprendre ce que veut le patron
-    historique = MEMOIRE.get(str(chat_id), [])[-12:]
-    messages = [{"role": "system", "content": _systeme(texte)}] + historique + [{"role": "user", "content": texte}]
-    try:
-        sortie = _appel_llm(messages)
-    except Exception:
-        envoyer("Je n'arrive pas à réfléchir pour l'instant (les modèles gratuits ont une limite par minute). Réessaie dans une minute 🙏")
+        d = _parser_reponse_nova(sortie)
+        reponse = str(d.get("reponse") or "").strip()
+        action = str(d.get("action") or "aucune").strip().lower() if autoriser_actions else "aucune"
+        retenir(chat_cle, "user", texte)
+
+        # Garde-fou GitHub : si le modèle refuse à tort en demandant une clé SSH / un token / le nom du repo
+        # alors que GitHub (ou la lecture locale) est disponible, on lance directement la mission.
+        if autoriser_actions and action == "aucune":
+            n_rep = _normaliser(reponse)
+            n_txt = _normaliser(texte)
+            parle_de_github = bool(re.search(
+                r"\b(github|git|depot|repo|repository|fichier|fichiers|code|app\s+py|readme|commit|commits|branche|branches|pull request|bug|requirements)\b",
+                n_txt,
+            ))
+            demande_config = bool(re.search(r"\b(comment configurer|comment creer un token|cest quoi ssh|tutoriel)\b", n_txt))
+            refus_ssh_repo = bool(re.search(r"\b(cle ssh|clef ssh|ssh|nom du repo|nom du depot|fourni\w*\s+.*token|besoin\s+.*token|acces au depot|pas acces)\b", n_rep))
+            est_demande_ecriture = bool(re.search(r"\b(modifie|corrige|cree|ajoute|supprime|commit|branche|pull request|pousse|push|ecris|remplace)\b", n_txt))
+            _, _gh_r_cfg, _ = _github_config()
+            if parle_de_github and refus_ssh_repo and not demande_config and (
+                github_est_configure() or (not est_demande_ecriture and _peut_lire_local(_gh_r_cfg))
+            ):
+                action = "mission"
+                d["mission"] = texte
+                d["agent"] = choisir_agent(texte)
+                reponse = "Je vais voir ça directement dans le dépôt GitHub (aucune clé SSH n'est nécessaire)."
+
+        if action == "mission" and not reponse:
+            reponse = "Ça marche, je m'en occupe tout de suite !"
+
+        if reponse:
+            envoyer(reponse)
+            retenir(chat_cle, "assistant", reponse)
+            if voix:
+                _parler(reponse, chat_id=chat_tg)
+
+        if autoriser_actions and action != "aucune":
+            action_a_lancer = (action, d)
+
+    # 3) exécuter l'action éventuelle hors du verrou pour pouvoir continuer à discuter pendant une mission longue
+    if not action_a_lancer:
         return
-    d = _extraire_json(sortie) or {"reponse": sortie, "action": "aucune"}
-    reponse = str(d.get("reponse") or "").strip()
-    action = str(d.get("action") or "aucune").strip().lower()
-    retenir(chat_id, "user", texte)
-
-    # Garde-fou : si le modèle refuse à tort en demandant une clé SSH / un token / le nom du repo
-    # alors que GitHub (ou la lecture locale) est disponible, on lance directement la mission.
-    if action == "aucune":
-        n_rep = _normaliser(reponse)
-        n_txt = _normaliser(texte)
-        parle_de_github = bool(re.search(
-            r"\b(github|git|depot|repo|repository|fichier|fichiers|code|app\s+py|readme|commit|commits|branche|branches|pull request|bug|requirements)\b",
-            n_txt,
-        ))
-        demande_config = bool(re.search(r"\b(comment configurer|comment creer un token|cest quoi ssh|tutoriel)\b", n_txt))
-        refus_ssh_repo = bool(re.search(r"\b(cle ssh|clef ssh|ssh|nom du repo|nom du depot|fourni\w*\s+.*token|besoin\s+.*token|acces au depot|pas acces)\b", n_rep))
-        est_demande_ecriture = bool(re.search(r"\b(modifie|corrige|cree|ajoute|supprime|commit|branche|pull request|pousse|push|ecris|remplace)\b", n_txt))
-        _, _gh_r_cfg, _ = _github_config()
-        if parle_de_github and refus_ssh_repo and not demande_config and (
-            github_est_configure() or (not est_demande_ecriture and _peut_lire_local(_gh_r_cfg))
-        ):
-            action = "mission"
-            d["mission"] = texte
-            d["agent"] = choisir_agent(texte)
-            reponse = "Je regarde directement dans le dépôt GitHub (aucune clé SSH n'est nécessaire)."
-
-    if reponse:
-        envoyer(reponse)
-        retenir(chat_id, "assistant", reponse)
-        if voix:
-            _parler(reponse)
-
-    # 3) agir si nécessaire
+    action, d = action_a_lancer
     if action == "mission":
         consigne = str(d.get("mission") or texte).strip()
         agent = str(d.get("agent") or "").strip().lower()
         if agent not in AGENTS_VALIDES:
             agent = choisir_agent(consigne + " " + texte)
-        contexte = "\n".join(f"{m['role']} : {m['content'][:300]}" for m in MEMOIRE.get(str(chat_id), [])[-7:-1])
+        hist_ctx = _historique_recent(chat_cle, max_msgs=7)[:-1]
+        contexte = "\n".join(f"{m['role']} : {m['content'][:400]}" for m in hist_ctx)
         ordre = consigne + f"\n\n(Message d'origine du patron : {texte})" + (f"\n\nContexte récent :\n{contexte}" if contexte else "")
-        envoyer(f"🔧 Je confie ça {NOMS_AGENTS.get(agent, 'à toute l’équipe')}. Je te donne des nouvelles en route.")
-        suivre_mission(ordre, agent, envoyer, lambda sortie: _conclure_mission(chat_id, sortie, envoyer, voix))
+        suivre_mission(ordre, agent, envoyer, lambda sortie_m: _conclure_mission(chat_cle, sortie_m, envoyer, voix, chat_id_audio=chat_tg))
     elif action in ("ventes", "produits", "commentaires", "visibilite", "prospects", "github"):
         try:
             if action == "ventes":
@@ -4216,27 +4452,27 @@ def converser(chat_id, texte, envoyer, voix=False):
                 n = len(charger_prospects())
                 if n:
                     send_telegram_document(prospects_csv(), "🎯 Carnet de prospects")
-                    res = f"Je t'envoie le carnet sur Telegram ({n} prospects)."
+                    res = f"Je t'envoie le carnet ({n} prospects)."
                 else:
                     res = "Le carnet de prospects est vide pour l'instant."
         except Exception as e:
             res = f"Je n'ai pas pu le faire : {_masquer(e)[:300]}"
         envoyer(res)
-        retenir(chat_id, "assistant", res[:600])
+        retenir(chat_cle, "assistant", res[:1500])
 
 
 def _callbacks_etape(envoyer):
-    """Retourne (étape, tâche) : appelés par CrewAI à chaque pas ; envoient des nouvelles sans spammer."""
-    dernier = {"t": 0.0}
+    """Retourne (étape, tâche) : appelés par CrewAI à chaque pas ; reste discret pour ne pas spammer le chat."""
+    dernier = {"t": time.time()}
 
     def etape(step):
         try:
             outil = getattr(step, "tool", None)
             if outil:
                 ETAT_MISSION["etape"] = f"outil « {outil} »"
-                if time.time() - dernier["t"] > 25:
+                if time.time() - dernier["t"] > 60:
                     dernier["t"] = time.time()
-                    envoyer(f"🔧 {outil}...")
+                    envoyer(f"Je suis dessus ({outil.lower()})…")
             else:
                 ETAT_MISSION["etape"] = "réflexion"
         except Exception:
@@ -4248,17 +4484,17 @@ def _callbacks_etape(envoyer):
     return etape, tache
 
 
-def _conclure_mission(chat_id, sortie, envoyer, voix):
+def _conclure_mission(chat_id, sortie, envoyer, voix, chat_id_audio=None):
     if "erreur" in sortie:
-        msg = "Aïe, la mission a échoué. " + expliquer_erreur(sortie["erreur"])
+        msg = "Aïe, j'ai eu un souci en cours de route. " + expliquer_erreur(sortie["erreur"])
         envoyer(msg)
         retenir(chat_id, "assistant", msg)
         return
-    resultat = (sortie.get("texte") or "").strip() or "(l'équipe n'a rien renvoyé)"
-    envoyer("Voilà ce que l'équipe a fait :\n\n" + resultat)
-    retenir(chat_id, "assistant", "Résultat de la mission : " + resultat[:600])
+    resultat = (sortie.get("texte") or "").strip() or "(rien renvoyé cette fois)"
+    envoyer(resultat)
+    retenir(chat_id, "assistant", resultat[:1500])
     if voix:
-        _parler(resultat[:900])
+        _parler(resultat, chat_id=chat_id_audio)
 
 
 def suivre_mission(ordre, agent, envoyer, quand_fini):
@@ -4309,26 +4545,54 @@ def suivre_mission(ordre, agent, envoyer, quand_fini):
     quand_fini(sortie)
 
 
-def _parler(texte):
-    """Envoie la réponse en message audio sur Telegram (voix gratuite)."""
+def _couper_phrase(texte, maxi=1500):
+    t = str(texte or "").strip()
+    if len(t) <= maxi:
+        return t
+    fen = t[:maxi]
+    for sep in (". ", "! ", "? ", "\n", " "):
+        idx = fen.rfind(sep)
+        if idx >= maxi // 2:
+            return fen[: idx + (1 if sep in (". ", "! ", "? ") else 0)].strip()
+    return fen.strip()
+
+
+def _parler(texte, chat_id=None):
+    """Envoie la réponse en message audio sur Telegram (voix gratuite), dans le bon chat."""
     try:
+        extrait = _couper_phrase(texte, 1500)
+        if not extrait:
+            return
         chemin = os.path.join(DOSSIER_VIDEOS, f"parole_{uuid.uuid4().hex[:6]}.mp3")
-        synthese_vocale(texte[:900], chemin)
-        send_telegram_audio(chemin, "")
+        synthese_vocale(extrait, chemin)
+        send_telegram_audio(chemin, "", chat_id=chat_id)
     except Exception as e:
         print(f"Voix indisponible : {_masquer(e)}")
 
 
-def transcrire_audio(octets):
-    """Message vocal -> texte, avec Whisper chez Groq (offre gratuite, avec limites)."""
-    cle = os.environ.get("GROQ_API_KEY", "")
+def _doit_repondre_voix(chat_id, entree_vocale=False):
+    mode = PREFS_VOIX.get(str(chat_id)) or secret("REPONSE_VOCALE", "voix").strip().lower()
+    if mode in ("toujours", "oui", "on", "always"):
+        return True
+    if mode in ("non", "off", "texte", "never"):
+        return False
+    return bool(entree_vocale)
+
+
+def transcrire_audio(octets, nom_fichier="vocal.ogg", mime="audio/ogg"):
+    """Message vocal / audio / vidéo ronde -> texte, avec Whisper chez Groq (détection automatique de la langue)."""
+    cle = os.environ.get("GROQ_API_KEY", "").strip()
     if not cle:
         raise RuntimeError("GROQ_API_KEY manquant.")
+    data = {"model": secret("MODELE_STT", "whisper-large-v3-turbo"), "response_format": "json"}
+    langue = secret("LANGUE_VOCAL", "").strip()
+    if langue:
+        data["language"] = langue
     r = requests.post(
         "https://api.groq.com/openai/v1/audio/transcriptions",
         headers={"Authorization": f"Bearer {cle}"},
-        files={"file": ("vocal.ogg", octets, "audio/ogg")},
-        data={"model": secret("MODELE_STT", "whisper-large-v3-turbo"), "language": "fr", "response_format": "json"},
+        files={"file": (nom_fichier, octets, mime)},
+        data=data,
         timeout=90,
     )
     r.raise_for_status()
@@ -4336,23 +4600,103 @@ def transcrire_audio(octets):
     if not texte:
         raise RuntimeError("Aucun texte reconnu.")
     return texte
+
+
+def _decrire_image_si_possible(octets, mime="image/jpeg"):
+    """Si GEMINI_API_KEY est configurée, lit brièvement l'image pour que le bot puisse réagir dessus naturellement."""
+    cle = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not cle:
+        return ""
+    try:
+        from google import genai
+        from google.genai import types as gtypes
+
+        client = genai.Client(api_key=cle)
+        modele = secret("MODEL_VISION", "gemini-2.0-flash").strip().replace("gemini/", "")
+        rep = client.models.generate_content(
+            model=modele,
+            contents=[
+                gtypes.Part.from_bytes(data=octets, mime_type=mime),
+                "Décris fidèlement et brièvement cette image en français (sujet, ambiance, texte visible s'il y en a).",
+            ],
+        )
+        return (getattr(rep, "text", "") or "").strip()[:800]
+    except Exception:
+        return ""
 # --- CONVERSATION END ---
 
 
 # =====================================================
-# BOT TELEGRAM (réservé au patron)
+# BOT TELEGRAM (conversation libre + commandes)
 # =====================================================
 # --- BOT START ---
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await verifier(update):
+    if not await verifier(update, chat_libre=True):
         return
-    await update.message.reply_text(
-        "Salut ! Parle-moi normalement, comme à un collègue : une question, une idée, un ordre, même un message vocal. "
-        "Je te réponds, et je lance l'équipe quand il faut produire quelque chose. Rien ne part sur tes comptes sans ton accord.\n\n"
-        "Raccourcis si tu préfères : /ventes, /produits, /commentaires, /prospects, /visibilite, /github."
+    nom = secret("NOM_ASSISTANT", "Nova").strip() or "Nova"
+    await update.effective_message.reply_text(
+        f"Salut ! Moi c'est {nom} 🙂\n"
+        "Parle-moi juste normalement, comme à un ami — texte, vocal, vidéo ronde, photo, fichier ou sticker, "
+        "sur n'importe quel sujet et dans la langue que tu veux. "
+        "Et si tu as besoin que je lance un truc (GitHub, vidéo, ebook, recherche, boutique…), dis-le moi simplement !\n\n"
+        "Si jamais tu veux des raccourcis : /aide."
     )
+
+
+async def aide_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update, chat_libre=True):
+        return
+    lignes = [
+        "Tu peux juste me parler librement sans commande !",
+        "",
+        "Petits raccourcis utiles :",
+        "• /reset (ou /nouveau) — repartir sur une conversation neuve",
+        "• /voix — régler les réponses vocales (/voix vocal, /voix toujours, /voix non)",
+    ]
+    if est_chat_proprietaire(update.effective_chat.id):
+        lignes += [
+            "• /github [fichier] — état du dépôt GitHub ou aperçu d'un fichier",
+            "• /ventes [7j|30j|mois] — ventes Chariow",
+            "• /produits — produits Chariow",
+            "• /commentaires — brouillons de réponses YouTube",
+            "• /prospects — carnet de prospects CSV",
+            "• /visibilite — audit de visibilité",
+            "• /valider ID · /refuser ID · /repondre ID · /ignorer ID",
+        ]
+    await update.effective_message.reply_text("\n".join(lignes))
+
+
+async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update, chat_libre=True):
+        return
+    oublier_conversation(str(update.effective_chat.id))
+    await update.effective_message.reply_text("C'est tout propre, on repart de zéro ! De quoi tu veux parler ?")
+
+
+async def voix_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update, chat_libre=True):
+        return
+    cid = str(update.effective_chat.id)
+    arg = (context.args[0].strip().lower() if context.args else "")
+    if not arg:
+        actuel = PREFS_VOIX.get(cid) or secret("REPONSE_VOCALE", "voix").strip().lower()
+        ordre_modes = ["voix", "toujours", "non"]
+        idx = ordre_modes.index(actuel) if actuel in ordre_modes else 0
+        arg = ordre_modes[(idx + 1) % len(ordre_modes)]
+    if arg in ("toujours", "oui", "on"):
+        PREFS_VOIX[cid] = "toujours"
+        msg = "Ok, je te réponds en vocal à chaque message 🎙️"
+    elif arg in ("non", "off", "texte"):
+        PREFS_VOIX[cid] = "non"
+        msg = "Ok, réponses uniquement par écrit ✍️"
+    elif arg in ("voix", "vocal", "auto"):
+        PREFS_VOIX[cid] = "voix"
+        msg = "Ok, je te réponds en vocal quand tu m'envoies un vocal 🎙️"
+    else:
+        msg = "Choisis : /voix vocal, /voix toujours ou /voix non."
+    await update.effective_message.reply_text(msg)
 
 
 async def valider(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4498,43 +4842,190 @@ async def avec_saisie(update: Update, context: ContextTypes.DEFAULT_TYPE, foncti
         await tache
 
 
-def envoyer_telegram(texte):
-    ok, detail = send_telegram(texte)
+def envoyer_telegram(texte, chat_id=None):
+    ok, detail = send_telegram(texte, chat_id=chat_id)
     if not ok:
         print(f"Envoi Telegram impossible : {_masquer(detail)}")
 
 
+def _envoyeur_pour(chat_id):
+    return lambda texte: envoyer_telegram(texte, chat_id=chat_id)
+
+
+def _enrichir_avec_reponse(msg, texte):
+    """Si l'utilisateur répond à un ancien message Telegram, ajoute ce contexte discrètement."""
+    rep = getattr(msg, "reply_to_message", None)
+    extrait = ((getattr(rep, "text", None) or getattr(rep, "caption", None) or "").strip()) if rep else ""
+    if extrait:
+        return f"(en réponse au message : « {extrait[:400]} »)\n{texte}"
+    return texte
+
+
+async def _traiter_entree_telegram(update: Update, context: ContextTypes.DEFAULT_TYPE, texte: str, entree_vocale: bool = False):
+    chat_id = str(update.effective_chat.id)
+    autorise_actions = est_chat_proprietaire(chat_id)
+    voix = _doit_repondre_voix(chat_id, entree_vocale=entree_vocale)
+    msg = update.effective_message
+    try:
+        await avec_saisie(
+            update, context, converser,
+            chat_id, texte, _envoyeur_pour(chat_id), voix, autorise_actions,
+        )
+    except Exception as e:
+        await msg.reply_text(_masquer(f"Oups, j'ai eu un petit souci : {e}")[:800])
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await verifier(update):
+    if not await verifier(update, chat_libre=True):
         return
     msg = update.effective_message
-    voix = secret("REPONSE_VOCALE", "voix").strip().lower() == "toujours"
-    try:
-        await avec_saisie(update, context, converser, str(update.effective_chat.id), msg.text or "", envoyer_telegram, voix)
-    except Exception as e:
-        await msg.reply_text(_masquer(f"Oups, j'ai eu un souci : {e}")[:800])
+    texte = _enrichir_avec_reponse(msg, (msg.text or "").strip())
+    if not texte:
+        return
+    await _traiter_entree_telegram(update, context, texte, entree_vocale=False)
 
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await verifier(update):
+    if not await verifier(update, chat_libre=True):
         return
     msg = update.effective_message
     media = msg.voice or msg.audio
     if media is None:
         return
+    nom_f = getattr(media, "file_name", None) or ("vocal.ogg" if msg.voice else "audio.mp3")
+    mime = getattr(media, "mime_type", None) or ("audio/ogg" if msg.voice else "audio/mpeg")
     try:
         fichier = await media.get_file()
         octets = bytes(await fichier.download_as_bytearray())
-        texte = await asyncio.to_thread(transcrire_audio, octets)
+        texte = await asyncio.to_thread(transcrire_audio, octets, nom_f, mime)
     except Exception as e:
-        await msg.reply_text(_masquer(f"Je n'ai pas réussi à comprendre le vocal ({e}). Tu peux me l'écrire ?")[:600])
+        await msg.reply_text(_masquer(f"J'ai pas réussi à bien capter ton vocal ({e}). Tu peux me le réécrire ou me le renvoyer ?")[:600])
         return
-    await msg.reply_text(f"🎙️ J'ai compris : « {texte} »")
-    voix = secret("REPONSE_VOCALE", "voix").strip().lower() != "non"
+    if secret("ECHO_VOCAL", "non").strip().lower() in ("oui", "true", "1"):
+        await msg.reply_text(f"🎙️ « {texte} »")
+    texte = _enrichir_avec_reponse(msg, texte)
+    await _traiter_entree_telegram(update, context, texte, entree_vocale=True)
+
+
+async def handle_video_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Transcrit les vidéos rondes Telegram pour y répondre naturellement."""
+    if not await verifier(update, chat_libre=True):
+        return
+    msg = update.effective_message
+    vnote = getattr(msg, "video_note", None)
+    if vnote is None:
+        return
     try:
-        await avec_saisie(update, context, converser, str(update.effective_chat.id), texte, envoyer_telegram, voix)
+        fichier = await vnote.get_file()
+        octets = bytes(await fichier.download_as_bytearray())
+        texte = await asyncio.to_thread(transcrire_audio, octets, "video_note.mp4", "video/mp4")
     except Exception as e:
-        await msg.reply_text(_masquer(f"Oups, j'ai eu un souci : {e}")[:800])
+        await msg.reply_text(_masquer(f"J'ai bien reçu ta vidéo ronde mais je n'ai pas pu capter l'audio ({e}).")[:500])
+        return
+    if secret("ECHO_VOCAL", "non").strip().lower() in ("oui", "true", "1"):
+        await msg.reply_text(f"🎥 « {texte} »")
+    await _traiter_entree_telegram(update, context, _enrichir_avec_reponse(msg, texte), entree_vocale=True)
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Reçoit une photo (avec ou sans légende), la garde dans les images et réagit naturellement."""
+    if not await verifier(update, chat_libre=True):
+        return
+    msg = update.effective_message
+    photos = getattr(msg, "photo", None) or []
+    legende = (msg.caption or "").strip()
+    desc_img, nom_img = "", ""
+    if photos:
+        try:
+            fichier = await photos[-1].get_file()
+            octets = bytes(await fichier.download_as_bytearray())
+            if est_chat_proprietaire(update.effective_chat.id):
+                nom_img = f"photo_{uuid.uuid4().hex[:6]}.jpg"
+                with open(os.path.join(DOSSIER_IMAGES, nom_img), "wb") as fh:
+                    fh.write(octets)
+            desc_img = await asyncio.to_thread(_decrire_image_si_possible, octets, "image/jpeg")
+        except Exception:
+            pass
+    morceaux = []
+    if desc_img:
+        morceaux.append(f"[L'utilisateur t'a envoyé une photo : {desc_img}]")
+    elif nom_img:
+        morceaux.append(f"[L'utilisateur t'a envoyé une photo (enregistrée sous {nom_img}), mais la vision d'image n'est pas active : dis-le naturellement seulement s'il te demande ce qu'il y a dessus.]")
+    else:
+        morceaux.append("[L'utilisateur t'a envoyé une photo, mais la vision d'image n'est pas active.]")
+    if legende:
+        morceaux.append(legende)
+    await _traiter_entree_telegram(update, context, _enrichir_avec_reponse(msg, "\n".join(morceaux)), entree_vocale=False)
+
+
+_EXT_DOC_TEXTE = {
+    ".txt", ".md", ".py", ".js", ".ts", ".jsx", ".tsx", ".html", ".htm", ".css",
+    ".json", ".csv", ".yaml", ".yml", ".toml", ".xml", ".sql", ".sh", ".log", ".ini", ".cfg",
+}
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Lit un fichier texte/code envoyé sur Telegram pour en discuter librement."""
+    if not await verifier(update, chat_libre=True):
+        return
+    msg = update.effective_message
+    doc = getattr(msg, "document", None)
+    if doc is None:
+        return
+    nom_brut = getattr(doc, "file_name", None) or "fichier"
+    nom_propre = ("".join(c for c in os.path.basename(nom_brut) if c.isalnum() or c in "-_. ").strip(". ")) or "fichier"
+    taille = int(getattr(doc, "file_size", 0) or 0)
+    legende = (msg.caption or "").strip()
+    _, ext = os.path.splitext(nom_propre.lower())
+    contenu_txt = ""
+    if ext in _EXT_DOC_TEXTE and taille <= 200_000:
+        try:
+            fichier = await doc.get_file()
+            octets = bytes(await fichier.download_as_bytearray())
+            if b"\x00" not in octets[:4096]:
+                contenu_txt = octets.decode("utf-8", errors="replace")[:8000]
+        except Exception:
+            pass
+    elif est_chat_proprietaire(update.effective_chat.id) and taille <= 5_000_000:
+        try:
+            fichier = await doc.get_file()
+            octets = bytes(await fichier.download_as_bytearray())
+            with open(os.path.join(DOSSIER_FICHIERS, nom_propre), "wb") as fh:
+                fh.write(octets)
+        except Exception:
+            pass
+    if contenu_txt:
+        corps = f"[Fichier envoyé : {nom_propre}]\n{contenu_txt}" + (f"\n\nMessage : {legende}" if legende else "")
+    else:
+        corps = f"[Fichier envoyé : {nom_propre} ({taille // 1024} Ko) — format binaire ou trop grand pour lecture directe]" + (
+            f"\n{legende}" if legende else ""
+        )
+    await _traiter_entree_telegram(update, context, _enrichir_avec_reponse(msg, corps), entree_vocale=False)
+
+
+async def handle_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Réagit naturellement aux stickers au lieu de laisser un silence."""
+    if not await verifier(update, chat_libre=True):
+        return
+    msg = update.effective_message
+    st_obj = getattr(msg, "sticker", None)
+    emoji = (getattr(st_obj, "emoji", None) or "🙂") if st_obj else "🙂"
+    await _traiter_entree_telegram(
+        update, context,
+        _enrichir_avec_reponse(msg, f"[L'utilisateur t'a envoyé un sticker {emoji}]"),
+        entree_vocale=False,
+    )
+
+
+async def handle_unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Traite une commande inconnue comme un message normal (ou sans silence brutal)."""
+    if not await verifier(update, chat_libre=True):
+        return
+    msg = update.effective_message
+    texte = (msg.text or "").lstrip("/").strip()
+    if not texte:
+        return
+    await _traiter_entree_telegram(update, context, texte, entree_vocale=False)
 
 
 @st.cache_resource
@@ -4570,33 +5061,29 @@ def explication_telegram(detail):
     return ""
 
 
-async def verifier(update: Update) -> bool:
-    """Accepte le patron. Au tout premier contact, le chat qui écrit est associé automatiquement (aucun identifiant à saisir)."""
+async def verifier(update: Update, chat_libre: bool = False) -> bool:
+    """Autorise le patron (auto-associé au premier contact, ou liste d'IDs dans TELEGRAM_CHAT_ID). Si TELEGRAM_ACCES='tous', les autres chats peuvent discuter librement sans accès aux actions privées."""
     chat = update.effective_chat
     if chat is None:
         return False
-    proprio = chat_proprietaire()
-    if not proprio:
+    autorises = chats_autorises()
+    if not autorises:
         associer_proprietaire(chat.id)
-        if update.effective_message is not None:
-            try:
-                await update.effective_message.reply_text(
-                    "Enchanté ! Je m'associe à ce chat : c'est toi le patron. Parle-moi comme à un collègue, je m'occupe du reste 🙂"
-                )
-            except Exception as e:
-                print(f"Message d'accueil impossible : {_masquer(e)}")
         return True
-    if str(chat.id) == proprio:
+    if str(chat.id) in autorises:
+        return True
+    if chat_libre and _telegram_ouvert():
         return True
     if update.effective_message is not None:
         if TELEGRAM_CHAT_ID:
             texte = (
-                "Ce chat n'est pas celui enregistré dans les secrets. Si c'est toi : supprime la ligne TELEGRAM_CHAT_ID "
-                f"dans les secrets Streamlit (ou remplace-la par {chat.id}), fais Reboot app, puis réécris-moi : je m'associerai tout seul."
+                "Ce chat n'est pas encore autorisé. Si c'est toi : ajoute "
+                f"{chat.id} dans TELEGRAM_CHAT_ID (séparé par une virgule), ou supprime TELEGRAM_CHAT_ID "
+                "(ou mets TELEGRAM_ACCES = \"tous\" pour la discussion libre) dans les secrets Streamlit, puis Reboot app."
             )
         else:
             texte = (
-                "Je suis déjà associé à un autre chat. Si c'est toi, va sur le site, section « État du bot Telegram », "
+                "Je suis déjà associé à un autre chat. Si c'est toi, va sur le site (onglet Connexions), "
                 "clique sur « Réinitialiser l'association », puis réécris-moi."
             )
         try:
@@ -4622,19 +5109,23 @@ async def apres_demarrage(app):
     ETAT_BOT["erreur"] = ""
     if not ETAT_BOT.get("notifie"):
         ETAT_BOT["notifie"] = True
-        await asyncio.to_thread(send_telegram, "🟢 Le bot est en ligne. Envoie-moi un ordre, ou /start pour la liste des commandes.")
+        if chat_proprietaire():
+            await asyncio.to_thread(send_telegram, "Hey, je suis en ligne ! Tu peux me parler quand tu veux 🙂")
 
 
 def construire_application():
     app = (
         Application.builder()
         .token(TELEGRAM_TOKEN)
-        .concurrent_updates(True)  # une mission longue ne bloque plus les autres messages
+        .concurrent_updates(True)  # une mission longue ne bloque plus la conversation
         .post_init(apres_demarrage)
         .build()
     )
     for nom, fonction in (
-        ("start", start), ("id", id_cmd), ("valider", valider), ("refuser", refuser),
+        ("start", start), ("aide", aide_cmd), ("help", aide_cmd),
+        ("reset", reset_cmd), ("nouveau", reset_cmd), ("oublier", reset_cmd),
+        ("voix", voix_cmd), ("id", id_cmd),
+        ("valider", valider), ("refuser", refuser),
         ("ventes", ventes_cmd), ("produits", produits_cmd), ("prospects", prospects_cmd),
         ("visibilite", visibilite_cmd), ("commentaires", commentaires_cmd),
         ("repondre", repondre_cmd), ("ignorer", ignorer_cmd), ("github", github_cmd),
@@ -4642,6 +5133,17 @@ def construire_application():
         app.add_handler(CommandHandler(nom, fonction))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
+    if hasattr(filters, "VIDEO_NOTE"):
+        app.add_handler(MessageHandler(filters.VIDEO_NOTE, handle_video_note))
+    if hasattr(filters, "PHOTO"):
+        app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    doc_filter = getattr(getattr(filters, "Document", None), "ALL", None)
+    if doc_filter is not None:
+        app.add_handler(MessageHandler(doc_filter, handle_document))
+    sticker_filter = getattr(getattr(filters, "Sticker", None), "ALL", None)
+    if sticker_filter is not None:
+        app.add_handler(MessageHandler(sticker_filter, handle_sticker))
+    app.add_handler(MessageHandler(filters.COMMAND, handle_unknown_command))
     app.add_error_handler(erreur_bot)
     return app
 
@@ -4754,7 +5256,7 @@ def _lister_fichiers():
     for dossier in (DOSSIER_FICHIERS, DOSSIER_VIDEOS):
         for nom_f in os.listdir(dossier):
             chemin_f = os.path.join(dossier, nom_f)
-            if os.path.isfile(chemin_f) and nom_f not in ("prospects.json", "proprietaire.json", "commentaires_traites.json"):
+            if os.path.isfile(chemin_f) and nom_f not in ("prospects.json", "proprietaire.json", "commentaires_traites.json", "memoire_chat.json") and not nom_f.endswith(".tmp"):
                 fichiers.append(chemin_f)
     return sorted(fichiers, key=os.path.getmtime, reverse=True)
 
@@ -5211,8 +5713,13 @@ with t_conn:
         'YT_PRIVACY = "public"                 # ou "private" / "unlisted"\n'
         'YT_CONTENU_IA = "non"                 # "oui" si contenu IA réaliste\n'
         'LLM_AGENTS = "groq"                   # "mix" = Groq + Gemini + OpenRouter\n'
-        'REPONSE_VOCALE = "voix"               # "toujours" ou "non"\n'
-        'NOM_ASSISTANT = "Nova"\n',
+        'REPONSE_VOCALE = "voix"               # "voix" (sur vocal), "toujours" ou "non" (réglable via /voix)\n'
+        'ECHO_VOCAL = "non"                    # "oui" pour afficher le texte transcrit des vocaux\n'
+        'LANGUE_VOCAL = ""                     # vide = détection auto (français, malgache, anglais...)\n'
+        'TEMP_CONVERSATION = "0.75"            # naturel / spontanéité du chat (0.0 à 1.5)\n'
+        'TELEGRAM_ACCES = "patron"             # "tous" = discussion libre ouverte (actions privées réservées au patron)\n'
+        'NOM_ASSISTANT = "Nova"\n'
+        'PERSONNALITE_ASSISTANT = ""           # optionnel : ex. "très drôle, directe, parle fr/mg"\n',
         language="toml",
     )
 
