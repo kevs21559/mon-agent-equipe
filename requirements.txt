@@ -14,3 +14,4 @@ gTTS
 ddgs
 google-api-python-client
 google-auth
+PyGithub
