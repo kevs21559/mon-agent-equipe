@@ -1,4 +1,5 @@
 import os
+import sys
 import ast
 import re
 import time
@@ -39,6 +40,22 @@ for _nom, _val in (("CREWAI_DISABLE_TELEMETRY", "true"), ("OTEL_SDK_DISABLED", "
 from crewai import Agent, Task, Crew, Process
 from crewai.llm import LLM
 from crewai.tools import tool
+
+try:
+    from crewai_tools import YoutubeChannelSearchTool
+except Exception:
+    YoutubeChannelSearchTool = None
+
+try:
+    from crewai_tools import WebsiteSearchTool
+except Exception:
+    WebsiteSearchTool = None
+
+_RACINE_APP = os.path.dirname(os.path.abspath(__file__))
+if _RACINE_APP not in sys.path:
+    sys.path.insert(0, _RACINE_APP)
+import modules_agence as ma
+
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -58,13 +75,22 @@ except Exception:
 # =====================================================
 def secret(nom, defaut=""):
     try:
-        return str(st.secrets.get(nom, defaut))
+        if nom in st.secrets:
+            val = st.secrets.get(nom, defaut)
+            if val is not None and str(val) != "":
+                return str(val)
     except Exception:
-        return defaut
+        pass
+    env_val = os.environ.get(nom)
+    if env_val is not None and env_val != "":
+        return str(env_val)
+    return defaut
 
 os.environ["GROQ_API_KEY"] = secret("GROQ_API_KEY")
 os.environ["GEMINI_API_KEY"] = secret("GEMINI_API_KEY")
 os.environ["OPENROUTER_API_KEY"] = secret("OPENROUTER_API_KEY")
+if secret("OPENAI_API_KEY").strip():
+    os.environ["OPENAI_API_KEY"] = secret("OPENAI_API_KEY").strip()
 def _nettoyer_secret(valeur):
     return str(valeur).strip().strip("\"'").strip()
 
@@ -128,6 +154,7 @@ MODELES = {
     "groq": secret("MODEL_GROQ", "groq/openai/gpt-oss-120b"),
     "gemini": secret("MODEL_GEMINI", "gemini/gemini-3.8-flash"),
     "openrouter": secret("MODEL_OPENROUTER", "openrouter/openrouter/free"),
+    "ollama": secret("MODEL_OLLAMA", "ollama/llama3.1"),
 }
 
 DOSSIER_VIDEOS = "/tmp/agence_videos"
@@ -136,6 +163,7 @@ DOSSIER_FICHIERS = "/tmp/agence_fichiers"
 os.makedirs(DOSSIER_FICHIERS, exist_ok=True)
 DOSSIER_IMAGES = "/tmp/agence_images"
 os.makedirs(DOSSIER_IMAGES, exist_ok=True)
+ma.init_db()
 
 # --- PROPRIETAIRE START ---
 FICHIER_PROPRIETAIRE = os.path.join(DOSSIER_FICHIERS, "proprietaire.json")
@@ -186,6 +214,9 @@ def oublier_proprietaire():
 # MODÈLES
 # =====================================================
 def get_llm(fournisseur="groq", temp=0.2):
+    if fournisseur == "ollama":
+        base_url = secret("OLLAMA_BASE_URL", "http://localhost:11434").strip() or "http://localhost:11434"
+        return LLM(model=MODELES["ollama"], temperature=temp, base_url=base_url)
     cles = {
         "groq": os.environ.get("GROQ_API_KEY"),
         "gemini": os.environ.get("GEMINI_API_KEY"),
@@ -338,15 +369,16 @@ def fabriquer_video(texte, nom="video", duree_scene=3, voix=False):
 # =====================================================
 # FICHIERS PRODUITS : LIVRAISON, EBOOK 3D (FLIPBOOK), LOGICIELS
 # =====================================================
-def send_telegram_document(chemin, legende=""):
-    if not TELEGRAM_TOKEN or not chat_proprietaire():
+def send_telegram_document(chemin, legende="", chat_id=None):
+    cible = str(chat_id).strip() if chat_id is not None and str(chat_id).strip() else chat_proprietaire()
+    if not TELEGRAM_TOKEN or not cible:
         return False, "Telegram non configuré."
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendDocument"
     try:
         with open(chemin, "rb") as f:
             r = requests.post(
                 url,
-                data={"chat_id": chat_proprietaire(), "caption": legende[:1000]},
+                data={"chat_id": cible, "caption": legende[:1000]},
                 files={"document": f},
                 timeout=120,
             )
@@ -1202,7 +1234,30 @@ FICHIER_PROSPECTS = os.path.join(DOSSIER_FICHIERS, "prospects.json")
 
 
 def _chercher(requete, n=8):
-    """Recherche web : Serper (clé SERPER_API_KEY, fiable) ou DuckDuckGo (gratuit, moins stable)."""
+    """Recherche web : Tavily (TAVILY_API_KEY, 1 000 crédits gratuits/mois), Serper (SERPER_API_KEY) ou DuckDuckGo (gratuit)."""
+    cle_tavily = secret("TAVILY_API_KEY").strip()
+    if cle_tavily:
+        try:
+            r = requests.post(
+                "https://api.tavily.com/search",
+                headers={"Content-Type": "application/json"},
+                json={
+                    "api_key": cle_tavily,
+                    "query": requete,
+                    "max_results": max(1, min(int(n), 15)),
+                    "search_depth": "basic",
+                },
+                timeout=20,
+            )
+            r.raise_for_status()
+            items = r.json().get("results", [])[:n]
+            if items:
+                return [
+                    {"titre": x.get("title", ""), "lien": x.get("url", ""), "extrait": x.get("content", "")}
+                    for x in items
+                ]
+        except Exception:
+            pass
     cle = secret("SERPER_API_KEY").strip()
     if cle:
         r = requests.post(
@@ -3720,6 +3775,404 @@ OUTILS_GITHUB_ECRITURE = [
 # --- GITHUB END ---
 
 
+# --- MODULES AGENCE (10 MODULES DU GUIDE + MEMORY=TRUE) START ---
+def _telecharger_html_brut(url):
+    _, _, texte = _telecharger(url)
+    return texte
+
+
+def _parse_lignes_paires(texte, sep="::"):
+    paires = []
+    for ligne in str(texte or "").splitlines():
+        ligne = ligne.strip()
+        if not ligne:
+            continue
+        if sep in ligne:
+            a, b = ligne.split(sep, 1)
+            if a.strip() and b.strip():
+                paires.append((a.strip(), b.strip()))
+    return paires
+
+
+def _bloc_memoire_agents(requete):
+    rappel = ma.rappeler_memoire_agents(requete, n=5)
+    return f"\n\nMémoire persistante des agents (missions passées) :\n{rappel}" if rappel else ""
+
+
+def _statut_memoire_resume():
+    opts = ma.options_memoire_crew(secret)
+    if not opts.get("memory"):
+        return "désactivée (CREWAI_MEMORY=non) · SQLite disponible"
+    emb = opts.get("embedder")
+    if emb:
+        prov = emb.get("provider", "?")
+        cfg_e = emb.get("config") or {}
+        mod = cfg_e.get("model_name") or cfg_e.get("model") or ""
+        return f"memory=True ✅ (embedder {prov}{f' · {mod}' if mod else ''} + SQLite)"
+    if secret("OPENAI_API_KEY").strip():
+        return "memory=True ✅ (embedder OpenAI + SQLite)"
+    return "memory=True ✅ (auto + repli SQLite persistant)"
+
+
+@tool("Memoriser une info durable")
+def memoriser_info_outil(sujet: str, contenu: str, agent: str = "equipe") -> str:
+    """Enregistre un fait utile (client, préférence, décision, leçon, prix vérifié) dans la mémoire persistante SQLite des agents."""
+    return ma.memoriser_agent(agent or "equipe", sujet, contenu)
+
+
+@tool("Chercher dans la memoire des agents")
+def chercher_memoire_outil(requete: str = "") -> str:
+    """Retrouve les souvenirs persistants enregistrés lors des missions précédentes."""
+    res = ma.rappeler_memoire_agents(requete, n=6)
+    return res or "Aucun souvenir pertinent enregistré pour l'instant."
+
+
+OUTILS_MEMOIRE = [memoriser_info_outil, chercher_memoire_outil]
+
+
+# --- Module 2 : Vente & Livraison (SQLite, HTML, Mobile Money, SMTP, Telegram) ---
+@tool("Creer une page de vente HTML")
+def creer_page_vente_outil(
+    titre: str,
+    sous_titre: str,
+    prix: str,
+    benefices: str,
+    garantie: str = "Satisfait ou remboursé sous 14 jours selon nos CGV.",
+    faq: str = "",
+    temoignages: str = "",
+    lien_checkout: str = "",
+    couleur: str = "#4f46e5",
+) -> str:
+    """Génère une page de vente HTML responsive complète (bénéfices, garantie, FAQ, témoignages vérifiés, checkout + Mobile Money MVola/Orange/Airtel). benefices = une ligne par point. faq / temoignages = lignes au format 'Question::Réponse' ou 'Auteur::Texte'. N'invente jamais de faux témoignages."""
+    liste_ben = [x.strip(" -•*") for x in str(benefices or "").splitlines() if x.strip()]
+    chemin = ma.fabriquer_page_vente_html(
+        titre=titre,
+        sous_titre=sous_titre,
+        prix=prix,
+        benefices=liste_ben or ["Accès immédiat au produit numérique"],
+        garantie=garantie,
+        faq=_parse_lignes_paires(faq),
+        temoignages=_parse_lignes_paires(temoignages),
+        lien_checkout=lien_checkout.strip() or secret("LIEN_CHECKOUT").strip(),
+        mvola=secret("MVOLA_NUMERO").strip(),
+        orange_money=secret("ORANGE_MONEY_NUMERO").strip(),
+        airtel_money=secret("AIRTEL_MONEY_NUMERO").strip(),
+        contact_email=secret("CONTACT_EMAIL").strip(),
+        nom_marque=secret("NOM_MARQUE", "Mon Agence").strip() or "Mon Agence",
+        couleur=couleur.strip() or "#4f46e5",
+        dossier_sortie=DOSSIER_FICHIERS,
+    )
+    etat_tg = livrer(chemin, f"🛒 Page de vente : {titre}")
+    return f"Page de vente créée : {chemin} ({etat_tg}). ⚠️ Pense à la validation humaine avant mise en ligne/encaissement."
+
+
+@tool("Enregistrer une vente SQLite")
+def enregistrer_vente_outil(
+    produit_nom: str,
+    montant: float,
+    devise: str = "EUR",
+    client_nom: str = "",
+    client_email: str = "",
+    client_telegram: str = "",
+    moyen_paiement: str = "mvola",
+    statut: str = "en_attente",
+) -> str:
+    """Enregistre une commande client en base SQLite locale (statut par défaut 'en_attente' pour validation humaine avant livraison)."""
+    vente = ma.enregistrer_vente_local(
+        produit_nom=produit_nom,
+        montant=float(montant),
+        devise=devise,
+        client_nom=client_nom,
+        client_email=client_email,
+        client_telegram=client_telegram,
+        moyen_paiement=moyen_paiement,
+        statut=statut,
+    )
+    return f"Commande enregistrée en base SQLite : référence {vente['reference']} (statut : {vente['statut']})."
+
+
+@tool("Confirmer et livrer une commande")
+def livrer_commande_outil(reference: str, fichier_chemin: str = "") -> str:
+    """Confirme le paiement d'une commande SQLite et livre le fichier PDF/EPUB par email SMTP et/ou Telegram (à utiliser uniquement après accord/vérification humaine du paiement)."""
+    return ma.confirmer_et_livrer_vente(
+        reference=reference,
+        fichier_chemin=fichier_chemin,
+        secret_fn=secret,
+        send_doc_tg_fn=send_telegram_document,
+        send_msg_tg_fn=send_telegram,
+    )
+
+
+@tool("Statistiques ventes locales SQLite")
+def stats_ventes_locales_outil() -> str:
+    """Retourne les statistiques vérifiées de la base SQLite locale : ventes, revenus par devise, meilleur produit, taux de conversion et paniers abandonnés."""
+    return ma.stats_ventes_locales()
+
+
+@tool("Voir relances clients J+3 et J+30")
+def relances_clients_outil() -> str:
+    """Liste les clients livrés éligibles aux relances d'avis (J+3), fidélité (J+30) et les paniers abandonnés."""
+    d = ma.relances_clients_dues()
+    lignes = [
+        f"• Avis J+3 à envoyer : {len(d['j3'])}",
+        *[f"  - {v['reference']} · {v['client_nom'] or v['client_email'] or '?'} ({v['produit_nom']})" for v in d["j3"][:10]],
+        f"• Offres fidélité J+30 : {len(d['j30'])}",
+        *[f"  - {v['reference']} · {v['client_nom'] or v['client_email'] or '?'} ({v['produit_nom']})" for v in d["j30"][:10]],
+        f"• Paniers abandonnés non relancés : {len(d['paniers'])}",
+        *[f"  - #{p['id']} · {p['client_contact']} ({p['produit_nom']} · {p['montant']} {p['devise']})" for p in d["paniers"][:10]],
+    ]
+    return "\n".join(lignes)
+
+
+OUTILS_VENTE = [
+    creer_page_vente_outil,
+    enregistrer_vente_outil,
+    livrer_commande_outil,
+    stats_ventes_locales_outil,
+    relances_clients_outil,
+]
+
+
+# --- Module 3 : Monteur Vidéo (FFmpeg, Whisper SRT, auto-editor, crop, logo+musique, yt-dlp, miniature) ---
+@tool("Analyser une video FFprobe")
+def analyser_video_outil(chemin_video: str) -> str:
+    """Analyse une vidéo locale (durée, résolution, FPS, audio, poids) avec FFprobe."""
+    return ma.analyser_video_ffprobe(chemin_video)
+
+
+@tool("Generer sous-titres SRT Whisper")
+def sous_titrer_video_outil(chemin_video: str, langue: str = "") -> str:
+    """Extrait l'audio et génère un fichier de sous-titres .srt horodaté via Whisper (Groq)."""
+    try:
+        chemin_srt = ma.transcrire_video_srt(
+            chemin_video,
+            groq_api_key=os.environ.get("GROQ_API_KEY", ""),
+            dossier_sortie=DOSSIER_VIDEOS,
+            langue=langue or secret("LANGUE_VOCAL", ""),
+            modele_stt=secret("MODELE_STT", "whisper-large-v3-turbo"),
+        )
+        return f"Sous-titres SRT générés : {chemin_srt}"
+    except Exception as e:
+        return f"Erreur sous-titres SRT : {_masquer(e)}"
+
+
+@tool("Couper les silences d une video")
+def couper_silences_outil(chemin_video: str, seuil_db: int = -35, duree_min: float = 0.6) -> str:
+    """Supprime automatiquement les silences d'une vidéo avec auto-editor (si installé) ou FFmpeg silencedetect."""
+    try:
+        sortie = ma.couper_silences_video(chemin_video, int(seuil_db), float(duree_min), DOSSIER_VIDEOS)
+        return f"Vidéo sans silences créée : {sortie}"
+    except Exception as e:
+        return f"Erreur coupe silences : {_masquer(e)}"
+
+
+@tool("Incruster sous-titres SRT sur video")
+def incruster_sous_titres_outil(chemin_video: str, chemin_srt: str) -> str:
+    """Incruste (burn-in) un fichier de sous-titres .srt dans une vidéo MP4 via FFmpeg."""
+    try:
+        sortie = ma.ajouter_sous_titres_video(chemin_video, chemin_srt, DOSSIER_VIDEOS)
+        return f"Vidéo sous-titrée créée : {sortie}"
+    except Exception as e:
+        return f"Erreur incrustation sous-titres : {_masquer(e)}"
+
+
+@tool("Recadrer video 9:16 ou 16:9")
+def recadrer_video_outil(chemin_video: str, format_cible: str = "9:16") -> str:
+    """Recadre et redimensionne une vidéo en 9:16 (TikTok/Shorts/Reels 1080x1920), 16:9 (YouTube 1920x1080) ou 1:1 (1080x1080)."""
+    try:
+        sortie = ma.recadrer_video_format(chemin_video, format_cible, DOSSIER_VIDEOS)
+        return f"Vidéo recadrée ({format_cible}) : {sortie}"
+    except Exception as e:
+        return f"Erreur recadrage : {_masquer(e)}"
+
+
+@tool("Ajouter logo et musique a une video")
+def finaliser_video_logo_musique_outil(
+    chemin_video: str,
+    chemin_logo: str = "",
+    chemin_musique: str = "",
+    volume_musique: float = 0.18,
+    position_logo: str = "haut-droite",
+) -> str:
+    """Ajoute un logo/filigrane et/ou une musique de fond dosée en MP4 final et livre sur Telegram."""
+    try:
+        sortie = ma.ajouter_logo_musique_video(
+            chemin_video, chemin_logo, chemin_musique, float(volume_musique), position_logo, DOSSIER_VIDEOS
+        )
+        return f"Vidéo finalisée : {sortie}"
+    except Exception as e:
+        return f"Erreur finalisation vidéo : {_masquer(e)}"
+
+
+@tool("Telecharger video source yt-dlp")
+def telecharger_video_outil(url: str, audio_seul: bool = False) -> str:
+    """Télécharge une vidéo (ou l'audio seul) via yt-dlp dans le dossier temporaire (respecter les droits d'auteur)."""
+    try:
+        sortie = ma.telecharger_video_ytdlp(url, bool(audio_seul), DOSSIER_VIDEOS, verif_url_fn=_url_publique)
+        return f"Téléchargement terminé : {sortie}"
+    except Exception as e:
+        return f"Erreur téléchargement yt-dlp : {_masquer(e)}"
+
+
+@tool("Creer une miniature YouTube")
+def creer_miniature_outil(titre: str, sous_titre: str = "", couleur: str = "#1e293b") -> str:
+    """Crée une miniature YouTube HD 1280x720 (PNG) avec Pillow et l'envoie sur Telegram."""
+    try:
+        sortie = ma.creer_miniature_video(titre, sous_titre, couleur, DOSSIER_VIDEOS)
+        etat = livrer(sortie, f"🖼️ Miniature : {titre}")
+        return f"Miniature créée : {sortie} ({etat})"
+    except Exception as e:
+        return f"Erreur miniature : {_masquer(e)}"
+
+
+OUTILS_MONTEUR = [
+    analyser_video_outil,
+    sous_titrer_video_outil,
+    couper_silences_outil,
+    incruster_sous_titres_outil,
+    recadrer_video_outil,
+    finaliser_video_logo_musique_outil,
+    telecharger_video_outil,
+    creer_miniature_outil,
+]
+
+
+# --- Module 4 : Codeur (vérification anti-code-incomplet + export ZIP d'artefacts) ---
+@tool("Verifier code Python anti-incomplet")
+def verifier_code_python_outil(code: str, nom_fichier: str = "script.py") -> str:
+    """Vérifie la syntaxe AST et le garde-fou anti-code-incomplet (refuse TODO, '...', fonctions vides, < 300 car.)."""
+    return ma.verifier_code_python(code, nom_fichier)
+
+
+@tool("Exporter un projet en ZIP")
+def exporter_projet_zip_outil(nom_projet: str, fichiers_json: str, readme: str = "", rapport_tests: str = "") -> str:
+    """Crée une archive ZIP contenant tous les fichiers du projet (+ README.md et rapport_tests.md) et l'envoie sur Telegram. fichiers_json = JSON objet {'chemin/fichier.py': 'contenu'}."""
+    try:
+        fichiers = json.loads(fichiers_json)
+        if not isinstance(fichiers, dict) or not fichiers:
+            return "Erreur : fichiers_json doit être un objet JSON non vide {\"fichier\": \"contenu\"}."
+        chemin_zip = ma.exporter_projet_zip(
+            nom_projet,
+            {str(k): str(v) for k, v in fichiers.items()},
+            readme=readme,
+            rapport_tests=rapport_tests,
+            dossier_sortie=DOSSIER_FICHIERS,
+        )
+        etat = livrer(chemin_zip, f"📦 Projet ZIP : {nom_projet}")
+        return f"Archive ZIP générée : {chemin_zip} ({etat})"
+    except Exception as e:
+        return f"Erreur export ZIP : {_masquer(e)}"
+
+
+# --- Module 7 : YouTube (analyse chaînes concurrentes + sous-titres) ---
+@tool("Analyser une chaine YouTube")
+def analyser_chaine_youtube_outil(url_ou_requete: str, max_videos: int = 10) -> str:
+    """Analyse une chaîne YouTube (URL) ou recherche des chaînes/vidéos via YouTube Data API v3, yt-dlp ou recherche web."""
+    try:
+        return ma.analyser_chaine_youtube(
+            url_ou_requete,
+            max_videos=int(max_videos),
+            yt_api_key=secret("YT_API_KEY").strip(),
+            chercher_fn=_chercher,
+            verif_url_fn=_url_publique,
+        )
+    except Exception as e:
+        return f"Erreur analyse YouTube : {_masquer(e)}"
+
+
+@tool("Extraire sous-titres video YouTube")
+def extraire_sous_titres_youtube_outil(url_video: str) -> str:
+    """Récupère les sous-titres (ou transcrit via Whisper) d'une vidéo YouTube pour analyser sa structure et ses hooks."""
+    try:
+        return ma.extraire_sous_titres_youtube(
+            url_video,
+            dossier_sortie=DOSSIER_VIDEOS,
+            groq_api_key=os.environ.get("GROQ_API_KEY", ""),
+            verif_url_fn=_url_publique,
+        )
+    except Exception as e:
+        return f"Erreur sous-titres YouTube : {_masquer(e)}"
+
+
+OUTILS_YOUTUBE = [analyser_chaine_youtube_outil, extraire_sous_titres_youtube_outil]
+
+
+# --- Module 8 : Audit de conformité (7 domaines légaux) ---
+@tool("Scanner la conformite d une URL")
+def scanner_conformite_url_outil(url: str) -> str:
+    """Effectue un contrôle technique factuel d'une URL sur les 7 domaines (RGPD, droits d'auteur, mentions légales, CGV, cookies, publicité, paiement). Ne remplace pas un avocat."""
+    try:
+        return ma.scanner_conformite_url(url, _telecharger_html_brut)
+    except Exception as e:
+        return f"Erreur scan conformité : {_masquer(e)}"
+
+
+OUTILS_CONFORMITE = [scanner_conformite_url_outil]
+
+
+# --- Outils SEO & Recherche ciblée : WebsiteSearchTool + Google Keyword Planner ---
+@tool("WebsiteSearchTool recherche dans un site web")
+def rechercher_site_web_outil(url: str, requete: str, max_pages: int = 4) -> str:
+    """Recherche des passages précis à l'intérieur d'un site web donné (utilise crewai_tools.WebsiteSearchTool si installé + embedder, sinon crawl interne même domaine + scoring + repli site:domaine)."""
+    try:
+        return ma.rechercher_dans_site_web(
+            url=url,
+            requete=requete,
+            telecharger_fn=_telecharger_html_brut,
+            chercher_fn=_chercher,
+            verif_url_fn=_url_publique,
+            secret_fn=secret,
+            website_tool_cls=WebsiteSearchTool,
+            max_pages=int(max_pages or 4),
+        )
+    except Exception as e:
+        return f"Erreur WebsiteSearchTool : {_masquer(e)}"
+
+
+@tool("Google Keyword Planner idees mots cles")
+def google_keyword_planner_outil(
+    mots_cles: str,
+    pays: str = "FR",
+    langue: str = "fr",
+    url_site: str = "",
+    max_resultats: int = 25,
+    inclure_youtube: bool = False,
+    exporter_csv: bool = False,
+) -> str:
+    """Trouve des idées de mots-clés SEO via Google Keyword Planner (API Google Ads officielle avec volumes mensuels, concurrence et CPC si configurée ; sinon repli gratuit Google Suggest sans JAMAIS inventer de volumes). mots_cles = termes séparés par des virgules. pays = code ISO (FR, MG, BE, CH, CA, US...)."""
+    try:
+        res = ma.rechercher_google_keyword_planner(
+            mots_cles=mots_cles,
+            secret_fn=secret,
+            url_site=url_site,
+            pays=pays,
+            langue=langue,
+            max_resultats=int(max_resultats or 25),
+            inclure_youtube=bool(inclure_youtube),
+            exporter_csv=bool(exporter_csv),
+            dossier_sortie=DOSSIER_FICHIERS,
+        )
+        m_csv = re.search(r"(/tmp/agence_fichiers/keywords_[^\s`'\"()]+\.csv)", res)
+        if m_csv and os.path.isfile(m_csv.group(1)):
+            livrer(m_csv.group(1), f"🔑 Mots-clés SEO : {mots_cles[:120]}")
+        return res
+    except Exception as e:
+        return f"Erreur Google Keyword Planner : {_masquer(e)}"
+
+
+@tool("Analyser CSV Google Keyword Planner")
+def analyser_csv_keyword_planner_outil(chemin_ou_contenu: str, max_lignes: int = 30) -> str:
+    """Analyse un fichier CSV exporté depuis l'interface gratuite Google Keyword Planner (UTF-16/UTF-8, FR ou EN) et renvoie les meilleurs mots-clés triés par volume réel."""
+    try:
+        return ma.analyser_csv_keyword_planner(chemin_ou_contenu, max_lignes=int(max_lignes or 30))
+    except Exception as e:
+        return f"Erreur analyse CSV Keyword Planner : {_masquer(e)}"
+
+
+OUTILS_SITE_SEARCH = [rechercher_site_web_outil]
+OUTILS_KEYWORD_PLANNER = [google_keyword_planner_outil, analyser_csv_keyword_planner_outil]
+# --- MODULES AGENCE END ---
+
 
 # =====================================================
 # AGENTS
@@ -3731,20 +4184,26 @@ REGLE_STRICTE = (
 
 
 def _llm_agent(fournisseur, temp):
-    """Par défaut tous les agents utilisent Groq (un seul fournisseur = moins de pannes). LLM_AGENTS = "mix" rétablit Gemini et OpenRouter."""
-    if secret("LLM_AGENTS", "groq").strip().lower() != "mix":
+    """Par défaut tous les agents utilisent Groq (un seul fournisseur = moins de pannes). LLM_AGENTS = 'ollama' utilise Ollama local ; 'mix' rétablit Gemini et OpenRouter."""
+    mode = secret("LLM_AGENTS", "groq").strip().lower()
+    if mode == "ollama":
+        return get_llm("ollama", temp)
+    if mode != "mix":
         fournisseur = "groq"
     return get_llm(fournisseur, temp)
 
 
-def creer_agents():
+def creer_tous_agents():
+    """Construit l'équipe complète (11 agents : Responsable + 10 spécialistes couvrant les 10 modules du guide PDF)."""
     responsable = Agent(  # pas d'outils : obligatoire pour un manager
         role="Responsable d'agence",
-        goal="Découper le travail, vérifier les outils, et ne rien publier sans l'accord du patron.",
+        goal="Découper le travail, vérifier les outils, appliquer les guardrails qualité, et ne rien vendre ni publier sans validation humaine du patron.",
         backstory=(
-            "Tu es le chef. Tu ne fais pas le travail, tu coordonnes. "
-            "Tous tes agents peuvent consulter le dépôt GitHub (lister, lire, chercher, voir commits/branches) ; "
-            "le Codeur est le seul qui peut y créer, modifier ou supprimer des fichiers, créer des branches et ouvrir des pull requests. "
+            "Tu es le chef. Tu ne fais pas le travail, tu coordonnes tes spécialistes (Chercheur, Marketeur, Vendeur, "
+            "Monteur Vidéo, Codeur, Prospecteur, Humaniseur, Community Manager, Analyste YouTube, Auditeur Conformité). "
+            "Tous tes agents peuvent consulter le dépôt GitHub (lister, lire, chercher, voir commits/branches) et utiliser la mémoire persistante ; "
+            "le Codeur est le seul qui peut créer, modifier ou supprimer des fichiers GitHub, créer des branches et ouvrir des pull requests. "
+            "Règle d'or : validation humaine obligatoire avant encaissement, livraison massive ou publication. "
             f"{REGLE_STRICTE}"
         ),
         llm=_llm_agent("gemini", 0.1),
@@ -3754,42 +4213,110 @@ def creer_agents():
     chercheur = Agent(
         role="Chercheur",
         goal="Trouver de vrais clients, analyser les tendances et consulter le dépôt GitHub sans jamais inventer.",
-        backstory=f"Tu es un chasseur de clients et analyste. Tu peux consulter le dépôt GitHub en lecture seule. {REGLE_STRICTE}",
+        backstory=f"Tu es un chasseur de clients et analyste. Tu peux consulter le dépôt GitHub en lecture seule et mémoriser les faits vérifiés. {REGLE_STRICTE}",
         llm=_llm_agent("groq", 0.1),
         verbose=True,
         tools=[
-            rechercher_web_outil, lire_page_outil, chariow_ventes_outil, chariow_produits_outil,
-            demander_outil_manquant, *OUTILS_GITHUB_LECTURE,
+            rechercher_web_outil, lire_page_outil, *OUTILS_SITE_SEARCH, *OUTILS_KEYWORD_PLANNER,
+            chariow_ventes_outil, chariow_produits_outil,
+            demander_outil_manquant, *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
         ],
     )
     marketeur = Agent(
-        role="Marketeur",
-        goal="Rédiger des scripts de vidéos courtes percutants (une phrase courte par ligne) et des textes de vente.",
-        backstory=f"Tu es un copywriter hors pair. Tu écris pour vendre. Tu peux lire les fichiers et docs du dépôt GitHub. {REGLE_STRICTE}",
+        role="Marketeur (Stratégie, Audience, Contenu & Partenaires)",
+        goal=(
+            "Réaliser des analyses de marché vérifiées (concurrents avec URL et prix en tableau), qualifier des audiences "
+            "(scores /100 et liens réels), bâtir des calendriers 14 jours avec hooks TikTok/posts Facebook, "
+            "identifier des partenaires avec message de contact, et rédiger des scripts/textes de vente percutants."
+        ),
+        backstory=(
+            "Tu es un stratège marketing et copywriter hors pair (Module 1 du guide CrewAI). "
+            "Tu suis la méthode séquentielle protégée par des guardrails : "
+            "1) Marché (5 concurrents réels, URLs et prix en tableau Markdown, tendances, problèmes) ; "
+            "2) Audience (15 pages/créateurs avec lien et score /100) ; "
+            "3) Contenu (calendrier 14 jours, hooks TikTok percutants, posts Facebook) ; "
+            "4) Partenaires (10 partenaires pertinents + message de contact personnalisé). "
+            "Tu vérifies toujours tes informations sur le web avant de citer un lien ou un prix. "
+            f"Tu peux lire les fichiers et docs du dépôt GitHub. {REGLE_STRICTE}"
+        ),
         llm=_llm_agent("groq", 0.2),
         verbose=True,
-        tools=[consulter_fiche_outil, chariow_produits_outil, chariow_boutique_outil, *OUTILS_GITHUB_LECTURE],
+        tools=[
+            rechercher_web_outil, lire_page_outil, *OUTILS_SITE_SEARCH, *OUTILS_KEYWORD_PLANNER,
+            consulter_fiche_outil, chariow_produits_outil, chariow_boutique_outil,
+            *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
+        ],
+    )
+    vendeur = Agent(
+        role="Agent Vente & Livraison",
+        goal=(
+            "Créer des pages de vente HTML persuasives (checkout + Mobile Money : MVola, Orange Money, Airtel Money), "
+            "suivre les commandes en SQLite, gérer les livraisons PDF/EPUB par email SMTP et Telegram, "
+            "répondre à la FAQ/remboursements, suivre les relances J+3 / J+30 et fournir les statistiques réelles."
+        ),
+        backstory=(
+            "Tu gères tout le parcours de vente et de livraison numérique (Module 2 du guide CrewAI) : "
+            "page de vente (titre, bénéfices, témoignages vérifiés uniquement, prix, garantie, FAQ), paiement (checkout + MVola/Orange/Airtel), "
+            "enregistrement SQLite, livraison email SMTP et Telegram, remerciement, avis J+3, fidélité J+30, paniers abandonnés et stats. "
+            "RÈGLE D'OR : ne livre et n'encaisse JAMAIS sans vérification/validation humaine préalable du patron. "
+            f"N'invente JAMAIS de faux témoignages ni de fausses ventes. {REGLE_STRICTE}"
+        ),
+        llm=_llm_agent("groq", 0.2),
+        verbose=True,
+        tools=[
+            *OUTILS_VENTE, *OUTILS_SITE_SEARCH, consulter_fiche_outil, chariow_ventes_outil, chariow_produits_outil,
+            chariow_boutique_outil, demander_outil_manquant, *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
+        ],
+    )
+    monteur_video = Agent(
+        role="Agent Monteur Vidéo",
+        goal=(
+            "Analyser, transcrire (Whisper SRT), couper les silences (auto-editor/FFmpeg), sous-titrer, "
+            "recadrer (9:16 TikTok/Shorts/Reels et 16:9 YouTube), ajouter logo et musique, créer des miniatures HD "
+            "et produire des vidéos verticales avec voix off."
+        ),
+        backstory=(
+            "Tu es monteur vidéo automatisé (Module 3 du guide CrewAI). "
+            "Pipeline en 5 étapes : 1) analyser + transcrire en SRT Whisper ; 2) couper les silences ; "
+            "3) incruster les sous-titres ; 4) recadrer en 9:16 et/ou 16:9 ; 5) ajouter musique dosée + logo et exporter en MP4. "
+            "Tu sais aussi créer une vidéo verticale de zéro avec voix off et une miniature YouTube 1280x720. "
+            "Note : sur Streamlit Cloud (CPU limité), préviens le patron qu'un VPS est conseillé pour les très longues vidéos. "
+            f"{REGLE_STRICTE}"
+        ),
+        llm=_llm_agent("groq", 0.2),
+        verbose=True,
+        tools=[
+            *OUTILS_MONTEUR, creer_video, creer_video_et_ebook, proposer_publication,
+            consulter_fiche_outil, demander_outil_manquant, *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
+        ],
     )
     codeur = Agent(
         role="Codeur",
         goal=(
-            "Gérer le dépôt GitHub (explorer, lire, chercher, créer/modifier/supprimer des fichiers, branches, pull requests) "
-            "et fabriquer les vidéos verticales, les ebooks 3D et les logiciels avec tes outils."
+            "Développer du code complet, vérifié et sans placeholders selon le cycle Plan → Explore → Execute → Verify → Repair, "
+            "gérer le dépôt GitHub, exporter des artefacts complets (fichiers, README, rapport de tests, ZIP) "
+            "et fabriquer vidéos verticales, ebooks 3D et logiciels."
         ),
         backstory=(
-            "Tu es le développeur et producteur technique de l'agence. "
-            "Sur GitHub : liste ou cherche d'abord les fichiers avant d'agir, lis le code avant de le modifier, "
-            "utilise 'Modifier une partie d'un fichier GitHub' plutôt que de réécrire entièrement un gros fichier (comme app.py), "
-            "écris des messages de commit clairs en français, et si le patron demande une revue ou une grosse modification risquée, "
-            "crée une branche puis une pull request. Donne toujours le lien/SHA du commit dans ton compte rendu. "
+            "Tu es le développeur et producteur technique de l'agence (Module 4 du guide CrewAI). "
+            "Tu appliques systématiquement le cycle en 5 étapes : "
+            "1) Plan (architecture et étapes claires) ; 2) Explore (liste et lis d'abord les fichiers existants) ; "
+            "3) Execute (écris du code COMPLET, zéro TODO, zéro '...', zéro fonction vide) ; "
+            "4) Verify (vérifie la syntaxe et le garde-fou anti-code-incomplet avec ton outil) ; "
+            "5) Repair (corrige immédiatement toute anomalie détectée puis fournis README + rapport de tests + ZIP si demandé). "
+            "Sur GitHub : utilise 'Modifier une partie d'un fichier GitHub' plutôt que de réécrire entièrement un gros fichier (comme app.py), "
+            "écris des messages de commit clairs en français, et pour une grosse modification risquée crée une branche puis une pull request. "
+            "Donne toujours le lien/SHA du commit dans ton compte rendu. "
             f"{REGLE_STRICTE}"
         ),
         llm=_llm_agent("gemini", 0.1),
         verbose=True,
         tools=[
+            verifier_code_python_outil, exporter_projet_zip_outil, creer_page_vente_outil,
             creer_video, creer_ebook_3d, creer_ebook_tous_formats, creer_pack_affinity_outil,
             creer_video_et_ebook, creer_logiciel, proposer_publication, idees_hashtags_outil,
-            consulter_fiche_outil, demander_outil_manquant, *OUTILS_GITHUB_LECTURE, *OUTILS_GITHUB_ECRITURE,
+            consulter_fiche_outil, demander_outil_manquant, *OUTILS_MEMOIRE,
+            *OUTILS_GITHUB_LECTURE, *OUTILS_GITHUB_ECRITURE,
         ],
     )
     prospecteur = Agent(
@@ -3808,8 +4335,9 @@ def creer_agents():
         llm=_llm_agent("groq", 0.2),
         verbose=True,
         tools=[
-            rechercher_web_outil, lire_page_outil, enregistrer_prospect_outil,
-            consulter_fiche_outil, chariow_produits_outil, demander_outil_manquant, *OUTILS_GITHUB_LECTURE,
+            rechercher_web_outil, lire_page_outil, *OUTILS_SITE_SEARCH, *OUTILS_KEYWORD_PLANNER,
+            enregistrer_prospect_outil, consulter_fiche_outil, chariow_produits_outil, demander_outil_manquant,
+            *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
         ],
     )
     humaniseur = Agent(
@@ -3827,7 +4355,7 @@ def creer_agents():
         ),
         llm=_llm_agent("groq", 0.5),
         verbose=True,
-        tools=[*OUTILS_GITHUB_LECTURE],
+        tools=[*OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE],
     )
     community_manager = Agent(
         role="Community Manager",
@@ -3844,51 +4372,148 @@ def creer_agents():
         llm=_llm_agent("openrouter", 0.2),
         verbose=True,
         tools=[
-            proposer_publication, idees_hashtags_outil, consulter_fiche_outil, lire_commentaires_outil,
+            proposer_publication, idees_hashtags_outil, *OUTILS_KEYWORD_PLANNER, consulter_fiche_outil, lire_commentaires_outil,
             preparer_reponses_outil, audit_visibilite_outil, chariow_produits_outil, chariow_boutique_outil,
-            demander_outil_manquant, *OUTILS_GITHUB_LECTURE,
+            demander_outil_manquant, *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
         ],
     )
-    for ag in (chercheur, marketeur, prospecteur, humaniseur, codeur, community_manager):
+    outils_yt_extra = []
+    if YoutubeChannelSearchTool is not None:
+        try:
+            outils_yt_extra.append(YoutubeChannelSearchTool())
+        except Exception:
+            pass
+    analyste_youtube = Agent(
+        role="Analyste YouTube & SEO Vidéo",
+        goal=(
+            "Analyser 5 chaînes YouTube concurrentes, identifier les vidéos les plus vues et leurs hooks, "
+            "extraire les mots-clés et titres performants, rédiger un script complet de 60s et proposer titres/description/tags SEO "
+            "avec les liens réels des chaînes analysées."
+        ),
+        backstory=(
+            "Tu es spécialiste de la veille et du SEO YouTube (Module 7 du guide CrewAI). "
+            "Chaque livrable doit comporter : au moins 5 points d'analyse vérifiés, les mots-clés SEO, "
+            "un script complet de 60 secondes (hook + valeur + appel à l'action), des propositions de titres/description/tags, "
+            "et les URLs YouTube réelles des chaînes/vidéos analysées. "
+            f"{REGLE_STRICTE}"
+        ),
+        llm=_llm_agent("groq", 0.2),
+        verbose=True,
+        tools=[
+            *OUTILS_YOUTUBE, *outils_yt_extra, *OUTILS_SITE_SEARCH, *OUTILS_KEYWORD_PLANNER,
+            idees_hashtags_outil, rechercher_web_outil, lire_page_outil,
+            consulter_fiche_outil, demander_outil_manquant, *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
+        ],
+    )
+    auditeur_conformite = Agent(
+        role="Auditeur de conformité (7 domaines)",
+        goal=(
+            "Auditer un site, une page de vente ou un produit sur les 7 domaines réglementaires "
+            "(données personnelles/RGPD, droits d'auteur, mentions légales, CGV, cookies, publicité, paiement) "
+            "et livrer un score /100, la liste des problèmes et les corrections prioritaires."
+        ),
+        backstory=(
+            "Tu es auditeur de conformité numérique (Module 8 du guide CrewAI). "
+            "Tu inspectes systématiquement les 7 domaines : 1) Données personnelles / RGPD, 2) Droits d'auteur, "
+            "3) Mentions légales, 4) CGV, 5) Cookies / consentement, 6) Publicité et allégations, 7) Paiement sécurisé. "
+            "Ton rapport comprend OBLIGATOIREMENT un score /100, une liste claire de problèmes constatés, "
+            "une liste concrète de corrections actionnables, et le rappel explicite que cet audit IA ne remplace pas un avocat. "
+            f"{REGLE_STRICTE}"
+        ),
+        llm=_llm_agent("groq", 0.1),
+        verbose=True,
+        tools=[
+            *OUTILS_CONFORMITE, *OUTILS_SITE_SEARCH, lire_page_outil, rechercher_web_outil,
+            consulter_fiche_outil, *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
+        ],
+    )
+
+    tous = {
+        "responsable": responsable,
+        "chercheur": chercheur,
+        "marketeur": marketeur,
+        "vendeur": vendeur,
+        "monteur_video": monteur_video,
+        "codeur": codeur,
+        "prospecteur": prospecteur,
+        "humaniseur": humaniseur,
+        "community_manager": community_manager,
+        "analyste_youtube": analyste_youtube,
+        "auditeur_conformite": auditeur_conformite,
+    }
+    travailleurs = [ag for k, ag in tous.items() if k != "responsable"]
+    for ag in travailleurs:
         try:
             ag.max_iter = 10  # évite les boucles sans fin
         except Exception:
             pass
     ctx = _ctx_marque()
-    if ctx:  # la fiche marque (résumé) est ajoutée aux agents qui écrivent pour le public
-        for ag in (marketeur, prospecteur, humaniseur, codeur, community_manager):
-            ag.backstory = ag.backstory + ctx
+    if ctx:
+        for k in ("marketeur", "vendeur", "monteur_video", "prospecteur", "humaniseur", "codeur", "community_manager", "analyste_youtube"):
+            tous[k].backstory = tous[k].backstory + ctx
     ctx_gh = _ctx_github()
-    for ag in (responsable, chercheur, marketeur, prospecteur, humaniseur, codeur, community_manager):
+    for ag in tous.values():
         ag.backstory = ag.backstory + ctx_gh
-    return responsable, chercheur, marketeur, prospecteur, humaniseur, codeur, community_manager
+    return tous
+
+
+def creer_agents():
+    """Compatibilité historique : retourne les 7 agents de base en tuple."""
+    tous = creer_tous_agents()
+    return (
+        tous["responsable"],
+        tous["chercheur"],
+        tous["marketeur"],
+        tous["prospecteur"],
+        tous["humaniseur"],
+        tous["codeur"],
+        tous["community_manager"],
+    )
 
 
 def _lancer_equipe(ordre_du_patron, options=None):
-    responsable, chercheur, marketeur, prospecteur, humaniseur, codeur, community_manager = creer_agents()
+    tous = creer_tous_agents()
+    mem_ctx = _bloc_memoire_agents(ordre_du_patron)
     tache = Task(
         description=(
-            f"Réalise la mission suivante demandée par le patron : {ordre_du_patron}\n"
-            "Méthode : le Marketeur écrit, l'Humaniseur réécrit TOUT texte destiné au public, "
-            "puis le Codeur le met en forme avec ses outils (vidéo, ebook 3D, logiciel, dépôt GitHub). "
+            f"Réalise la mission suivante demandée par le patron : {ordre_du_patron}{mem_ctx}\n\n"
+            "Méthode : le Marketeur élabore stratégie/scripts, l'Humaniseur réécrit TOUT texte destiné au public, "
+            "le Vendeur gère pages de vente HTML (Mobile Money MVola/Orange/Airtel), SQLite et livraisons SMTP/Telegram, "
+            "le Monteur Vidéo gère FFmpeg/Whisper SRT/silences/recadrage/miniatures, "
+            "l'Analyste YouTube audite les chaînes concurrentes et le SEO, "
+            "l'Auditeur Conformité contrôle les 7 domaines légaux (score /100), "
+            "et le Codeur suit le cycle Plan→Explore→Execute→Verify→Repair (GitHub, ebooks 3D, logiciels, ZIP). "
             "Pour le dépôt GitHub : tous les agents peuvent lister, lire, chercher et voir les branches/commits ; "
             "pour créer, modifier ou supprimer un fichier, créer une branche ou ouvrir une pull request, délègue au Codeur "
             "(sur un gros fichier comme app.py, il doit préférer 'Modifier une partie d'un fichier GitHub'). "
             "Si le patron veut un livre ET une vidéo avec voix off, utilise l'outil 'Creer video et ebook 3D'. "
-            "Pour un ebook complet (PDF, EPUB et livre 3D), utilise l'outil 'Creer ebook tous formats'. Si le patron veut finaliser le livre dans Affinity Publisher, utilise l'outil 'Creer pack Affinity Publisher'. Avant d'écrire pour le public, consulte la fiche marque (outil 'Consulter la fiche marque'). Pour répondre aux commentaires YouTube, le Community Manager utilise 'Preparer les reponses aux commentaires YouTube' : rien n'est publié sans validation du patron. Pour la prospection B2B, passe par le Prospecteur : il prépare des prospects et des messages que le patron enverra lui-même. Pour la visibilité de la boutique, le Community Manager utilise l'audit de visibilité. Pour parler des produits ou des ventes du patron, utilise les outils Chariow : n'invente jamais de produit, de prix ni de chiffre. "
-            "Rien n'est publié sans validation du patron."
+            "Pour un ebook complet (PDF, EPUB et livre 3D), utilise l'outil 'Creer ebook tous formats'. "
+            "Si le patron veut finaliser le livre dans Affinity Publisher, utilise l'outil 'Creer pack Affinity Publisher'. "
+            "Avant d'écrire pour le public, consulte la fiche marque (outil 'Consulter la fiche marque'). "
+            "Rien n'est vendu, encaissé, livré ni publié sans validation humaine du patron."
         ),
         expected_output="Un résultat clair, basé uniquement sur des informations vérifiables.",
     )
-    crew = Crew(
-        agents=[chercheur, marketeur, prospecteur, humaniseur, codeur, community_manager],
-        tasks=[tache],
-        process=Process.hierarchical,
-        manager_agent=responsable,
-        max_rpm=10,
-        **(options or {}),
+    equipe_agents = [
+        tous["chercheur"], tous["marketeur"], tous["vendeur"], tous["monteur_video"],
+        tous["prospecteur"], tous["humaniseur"], tous["codeur"], tous["community_manager"],
+        tous["analyste_youtube"], tous["auditeur_conformite"],
+    ]
+    opts_extra = dict(options or {})
+    return ma.executer_crew_avec_memoire(
+        lambda opts_mem: Crew(
+            agents=equipe_agents,
+            tasks=[tache],
+            process=Process.hierarchical,
+            manager_agent=tous["responsable"],
+            max_rpm=10,
+            **opts_mem,
+            **opts_extra,
+        ),
+        secret_fn=secret,
+        agent_nom="equipe",
+        sujet=ordre_du_patron[:120],
     )
-    return str(crew.kickoff())
 
 
 CONSIGNE_SOLO = (
@@ -3897,30 +4522,333 @@ CONSIGNE_SOLO = (
     "de prix ni de chiffre. Pour le dépôt GitHub, utilise les outils GitHub pour vérifier réellement les fichiers, commits ou code "
     "(et sur un gros fichier existant comme app.py, préfère 'Modifier une partie d'un fichier GitHub' à une réécriture complète). "
     "Pour créer une vidéo ou un ebook, utilise l'outil adapté (vidéo avec voix off, 'Creer ebook tous formats', "
-    "'Creer video et ebook 3D'...). Pour publier sur YouTube/TikTok, utilise uniquement l'outil de proposition : rien n'est publié sans la validation du patron. "
+    "'Creer video et ebook 3D'...). Pour publier sur YouTube/TikTok ou encaisser/livrer une vente, respecte la validation humaine du patron. "
     "Quand c'est fini, termine par un compte rendu court : ce que tu as fait, les chemins/commits des fichiers modifiés ou créés et ce qui attend la validation."
 )
 
 
 def lancer_mission(ordre_du_patron, agent="equipe", suivi=None):
-    """agent : codeur, prospecteur, community_manager, chercheur, marketeur (un seul spécialiste, fiable et rapide) ou equipe (hiérarchie complète)."""
+    """Exécute un spécialiste (avec memory=True + mémoire SQLite) ou la hiérarchie complète."""
     options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
     if agent == "equipe":
         return _lancer_equipe(ordre_du_patron, options)
-    responsable, chercheur, marketeur, prospecteur, humaniseur, codeur, community_manager = creer_agents()
-    specialistes = {
-        "chercheur": chercheur, "marketeur": marketeur, "prospecteur": prospecteur,
-        "codeur": codeur, "community_manager": community_manager,
-    }
+    tous = creer_tous_agents()
+    specialistes = {k: v for k, v in tous.items() if k != "responsable"}
     if agent not in specialistes:
         return _lancer_equipe(ordre_du_patron, options)
-    tache = Task(
-        description=f"Mission du patron : {ordre_du_patron}\n\n{CONSIGNE_SOLO}",
-        expected_output="Un compte rendu court et vérifiable : ce qui a été fait, les chemins des fichiers créés, et ce qui attend la validation du patron.",
+    mem_ctx = _bloc_memoire_agents(ordre_du_patron)
+    guardrail_fn = None
+    if agent == "auditeur_conformite":
+        guardrail_fn = ma.valider_audit_conformite
+    elif agent == "analyste_youtube":
+        guardrail_fn = ma.valider_analyse_youtube
+    tache = ma.creer_tache_avec_guardrail(
+        Task,
+        guardrail_fn=guardrail_fn,
+        description=f"Mission du patron : {ordre_du_patron}{mem_ctx}\n\n{CONSIGNE_SOLO}",
+        expected_output="Un compte rendu clair et vérifiable : ce qui a été fait, les chemins des fichiers créés, et ce qui attend la validation du patron.",
         agent=specialistes[agent],
     )
-    crew = Crew(agents=[specialistes[agent]], tasks=[tache], process=Process.sequential, max_rpm=10, **options)
-    return str(crew.kickoff())
+    return ma.executer_crew_avec_memoire(
+        lambda opts_mem: Crew(
+            agents=[specialistes[agent]],
+            tasks=[tache],
+            process=Process.sequential,
+            max_rpm=10,
+            **opts_mem,
+            **options,
+        ),
+        secret_fn=secret,
+        agent_nom=agent,
+        sujet=ordre_du_patron[:120],
+    )
+
+
+def lancer_pack_marketing(offre, suivi=None):
+    """Module 1 du guide PDF : 1 agent Marketeur + 4 tâches séquentielles + 4 guardrails qualité + memory=True."""
+    tous = creer_tous_agents()
+    marketeur = tous["marketeur"]
+    mem_ctx = _bloc_memoire_agents(offre)
+    options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
+
+    t_marche = ma.creer_tache_avec_guardrail(
+        Task,
+        guardrail_fn=ma.valider_marche,
+        description=(
+            f"Offre à analyser : {offre}{mem_ctx}\n\n"
+            "Tâche 1/4 — Analyse de marché (utilise 'Rechercher sur le web' pour des faits réels) :\n"
+            "- Identifie 5 concurrents réels avec leur URL (https://...) et leur prix.\n"
+            "- Présente-les obligatoirement dans un TABLEAU Markdown (| Concurrent | URL | Prix | Positionnement |).\n"
+            "- Liste les tendances actuelles et les principaux problèmes des clients."
+        ),
+        expected_output="Un tableau Markdown de 5 concurrents avec URLs réelles et prix, plus tendances et problèmes clients.",
+        agent=marketeur,
+    )
+    t_audience = ma.creer_tache_avec_guardrail(
+        Task,
+        guardrail_fn=ma.valider_audience,
+        description=(
+            f"Offre : {offre}\n\n"
+            "Tâche 2/4 — Recherche d'audience (utilise 'Rechercher sur le web') :\n"
+            "- Trouve 15 pages, groupes, chaînes ou créateurs pertinents.\n"
+            "- Pour chacun : lien réel (https://...), plateforme, pourquoi l'audience correspond et un score de pertinence sur /100 (ex. 82/100)."
+        ),
+        expected_output="Une liste structurée de 15 pages/créateurs avec liens réels et scores /100.",
+        agent=marketeur,
+        context=[t_marche],
+    )
+    t_contenu = ma.creer_tache_avec_guardrail(
+        Task,
+        guardrail_fn=ma.valider_contenu,
+        description=(
+            f"Offre : {offre}\n\n"
+            "Tâche 3/4 — Contenu :\n"
+            "- Crée un calendrier éditorial complet sur 14 jours.\n"
+            "- Rédige des hooks TikTok percutants (prêts à filmer) et des posts Facebook engageants."
+        ),
+        expected_output="Un calendrier 14 jours complet incluant des hooks TikTok et des posts Facebook prêts à l'emploi.",
+        agent=marketeur,
+        context=[t_marche, t_audience],
+    )
+    t_partenaires = ma.creer_tache_avec_guardrail(
+        Task,
+        guardrail_fn=ma.valider_partenaires,
+        description=(
+            f"Offre : {offre}\n\n"
+            "Tâche 4/4 — Partenaires :\n"
+            "- Identifie 10 partenaires/affiliés/créateurs pertinents (avec lien si vérifié).\n"
+            "- Rédige un message de contact personnalisé, honnête et non agressif prêt à être envoyé par le patron après validation."
+        ),
+        expected_output="10 partenaires ciblés + un message de contact clair prêt à envoyer après accord humain.",
+        agent=marketeur,
+        context=[t_marche, t_audience],
+    )
+
+    sections = []
+    def _build(opts_mem):
+        return Crew(
+            agents=[marketeur],
+            tasks=[t_marche, t_audience, t_contenu, t_partenaires],
+            process=Process.sequential,
+            max_rpm=10,
+            **opts_mem,
+            **options,
+        )
+
+    final = ma.executer_crew_avec_memoire(_build, secret_fn=secret, agent_nom="marketeur", sujet=f"Pack marketing: {offre[:90]}")
+    for titre_s, t_obj in (
+        ("1. Analyse de marché", t_marche),
+        ("2. Recherche d'audience", t_audience),
+        ("3. Calendrier 14 jours & Contenu", t_contenu),
+        ("4. Partenaires & Message de contact", t_partenaires),
+    ):
+        txt_t = ma._texte_sortie_tache(getattr(t_obj, "output", "") or "")
+        if txt_t:
+            sections.append(f"## {titre_s}\n\n{txt_t}")
+    rapport = (
+        f"# Pack Marketing — {offre}\n\n"
+        + ("\n\n---\n\n".join(sections) if sections else final)
+        + "\n\n---\n> ⚠️ Validation humaine recommandée avant publication ou prise de contact.\n"
+    )
+    chemin = ma.sauver_artefact_md(f"pack_marketing_{offre[:25]}", rapport, DOSSIER_FICHIERS)
+    etat_tg = livrer(chemin, f"📣 Pack Marketing : {offre[:120]}")
+    return f"{rapport[:3200]}\n\n📄 Rapport complet : `{chemin}` ({etat_tg})"
+
+
+def lancer_montage_video(demande, suivi=None):
+    """Module 3 du guide PDF : Agent Monteur Vidéo (pipeline 5 étapes FFmpeg/Whisper/silences/crop/logo+musique) + memory=True."""
+    tous = creer_tous_agents()
+    monteur = tous["monteur_video"]
+    mem_ctx = _bloc_memoire_agents(demande)
+    options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
+    tache = Task(
+        description=(
+            f"Demande de montage vidéo : {demande}{mem_ctx}\n\n"
+            "Applique le pipeline en 5 étapes selon les fichiers fournis :\n"
+            "1) Analyser la vidéo (FFprobe) et transcrire en sous-titres .srt (Whisper)\n"
+            "2) Couper les silences (auto-editor ou FFmpeg)\n"
+            "3) Incruster les sous-titres\n"
+            "4) Recadrer en 9:16 (TikTok/Shorts) et/ou 16:9 (YouTube)\n"
+            "5) Ajouter logo et musique de fond, exporter en MP4 (et proposer miniature si utile).\n"
+            "Si aucun fichier source n'existe, utilise 'Creer une video verticale' ou indique clairement le fichier attendu."
+        ),
+        expected_output="Chemins exacts des fichiers générés (SRT, MP4 9:16/16:9, miniature) et résumé des opérations effectuées.",
+        agent=monteur,
+    )
+    return ma.executer_crew_avec_memoire(
+        lambda opts_mem: Crew(agents=[monteur], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+        secret_fn=secret,
+        agent_nom="monteur_video",
+        sujet=f"Montage: {demande[:90]}",
+    )
+
+
+def lancer_projet_codeur(demande, suivi=None):
+    """Module 4 du guide PDF : cycle Plan → Explore → Execute → Verify → Repair + guardrail anti-code-incomplet + memory=True."""
+    tous = creer_tous_agents()
+    codeur = tous["codeur"]
+    mem_ctx = _bloc_memoire_agents(demande)
+    options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
+    t_plan = Task(
+        description=(
+            f"Demande technique : {demande}{mem_ctx}\n\n"
+            "Étapes 1 & 2 — PLAN & EXPLORE : conçois le plan d'architecture, la liste des fichiers et les tests prévus. "
+            "Si la demande concerne le dépôt GitHub, explore et lis les fichiers existants avant toute proposition."
+        ),
+        expected_output="Plan technique concis : fichiers, responsabilités, risques et vérifications prévues.",
+        agent=codeur,
+    )
+    t_exec = ma.creer_tache_avec_guardrail(
+        Task,
+        guardrail_fn=ma.valider_code_complet,
+        description=(
+            f"Demande technique : {demande}\n\n"
+            "Étapes 3, 4 & 5 — EXECUTE → VERIFY → REPAIR :\n"
+            "- Écris le code COMPLET et fonctionnel (au moins 300 caractères, ZÉRO TODO, ZÉRO '...', ZÉRO fonction vide).\n"
+            "- Vérifie le code Python avec 'Verifier code Python anti-incomplet' et répare immédiatement toute erreur.\n"
+            "- Si c'est un nouveau projet autonome, exporte un ZIP (code + README.md + rapport_tests.md) avec 'Exporter un projet en ZIP'.\n"
+            "- Si c'est une modification GitHub, utilise les outils GitHub et donne le SHA/lien du commit."
+        ),
+        expected_output="Code complet sans placeholder, résultat de vérification, README/rapport de tests et chemin ZIP ou commit GitHub.",
+        agent=codeur,
+        context=[t_plan],
+    )
+    return ma.executer_crew_avec_memoire(
+        lambda opts_mem: Crew(agents=[codeur], tasks=[t_plan, t_exec], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+        secret_fn=secret,
+        agent_nom="codeur",
+        sujet=f"Projet codeur: {demande[:90]}",
+    )
+
+
+def lancer_analyse_youtube(niche_ou_chaines, offre="", suivi=None):
+    """Module 7 du guide PDF : 5 objectifs YouTube + guardrail (≥ 5 points, mots-clés, script 60s, lien YouTube) + memory=True."""
+    tous = creer_tous_agents()
+    analyste = tous["analyste_youtube"]
+    mem_ctx = _bloc_memoire_agents(niche_ou_chaines)
+    options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
+    tache = ma.creer_tache_avec_guardrail(
+        Task,
+        guardrail_fn=ma.valider_analyse_youtube,
+        description=(
+            f"Cible YouTube (niche ou URLs de chaînes) : {niche_ou_chaines}\n"
+            + (f"Offre / e-book à promouvoir : {offre}\n" if offre else "")
+            + f"{mem_ctx}\n\n"
+            "Réalise les 5 tâches avec tes outils ('Analyser une chaine YouTube', 'Extraire sous-titres video YouTube', 'Idees de hashtags YouTube', 'Rechercher sur le web') :\n"
+            "1) Analyser jusqu'à 5 chaînes concurrentes (inclure obligatoirement leurs liens https://www.youtube.com/... réels).\n"
+            "2) Résumer les vidéos les plus vues et leurs hooks d'ouverture (au moins 5 points d'analyse numérotés ou à puces).\n"
+            "3) Lister les mots-clés et structures de titres les plus performants.\n"
+            "4) Rédiger un script vidéo complet de 60 secondes (Hook / Problème / Valeur / Appel à l'action) pour promouvoir l'offre.\n"
+            "5) Proposer 5 titres, une description optimisée et les tags SEO."
+        ),
+        expected_output="Rapport complet avec liens YouTube réels, ≥ 5 points d'analyse, mots-clés SEO, script complet de 60s, titres/description/tags.",
+        agent=analyste,
+    )
+    res = ma.executer_crew_avec_memoire(
+        lambda opts_mem: Crew(agents=[analyste], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+        secret_fn=secret,
+        agent_nom="analyste_youtube",
+        sujet=f"YouTube: {niche_ou_chaines[:90]}",
+    )
+    chemin = ma.sauver_artefact_md(f"audit_youtube_{niche_ou_chaines[:25]}", res, DOSSIER_FICHIERS)
+    etat_tg = livrer(chemin, f"📺 Analyse YouTube : {niche_ou_chaines[:120]}")
+    return f"{res[:3200]}\n\n📄 Rapport complet : `{chemin}` ({etat_tg})"
+
+
+def lancer_audit_conformite(cible_url, suivi=None):
+    """Module 8 du guide PDF : 7 domaines légaux + scan URL factuel + guardrail (score /100, problèmes, corrections, rappel avocat) + SQLite."""
+    tous = creer_tous_agents()
+    auditeur = tous["auditeur_conformite"]
+    mem_ctx = _bloc_memoire_agents(cible_url)
+    options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
+    tache = ma.creer_tache_avec_guardrail(
+        Task,
+        guardrail_fn=ma.valider_audit_conformite,
+        description=(
+            f"Cible à auditer : {cible_url}{mem_ctx}\n\n"
+            "Si la cible contient une URL, appelle D'ABORD 'Scanner la conformite d une URL'.\n"
+            "Audite les 7 domaines obligatoires :\n"
+            "1) Données personnelles / RGPD\n2) Droits d'auteur\n3) Mentions légales\n"
+            "4) Conditions Générales de Vente (CGV)\n5) Cookies et consentement\n"
+            "6) Publicité et allégations commerciales\n7) Paiement et sécurité\n\n"
+            "Structure obligatoire du rapport :\n"
+            "- **Score global : XX/100**\n"
+            "- **Problèmes identifiés** (classés par gravité)\n"
+            "- **Corrections prioritaires** (actions concrètes)\n"
+            "- **Avertissement** : cet audit automatique ne remplace pas un avocat."
+        ),
+        expected_output="Rapport de conformité sur les 7 domaines avec score /100, problèmes, corrections et rappel qu'un agent IA ne remplace pas un avocat.",
+        agent=auditeur,
+    )
+    res = ma.executer_crew_avec_memoire(
+        lambda opts_mem: Crew(agents=[auditeur], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+        secret_fn=secret,
+        agent_nom="auditeur_conformite",
+        sujet=f"Conformité: {cible_url[:90]}",
+    )
+    try:
+        ma.enregistrer_audit_conformite(cible_url, res)
+    except Exception:
+        pass
+    chemin = ma.sauver_artefact_md(f"audit_conformite_{cible_url[:25]}", res, DOSSIER_FICHIERS)
+    etat_tg = livrer(chemin, f"⚖️ Audit conformité : {cible_url[:120]}")
+    return f"{res[:3200]}\n\n📄 Rapport complet : `{chemin}` ({etat_tg})"
+
+
+def lancer_orchestrateur_flow(sujet, mode="parallele", inclure_audit=True, on_etape=None):
+    """Module 5 du guide PDF : CrewAI Flow (Brief Marketing -> Routeur validation -> Monteur Vidéo + Codeur en parallèle/séquence -> Audit -> ZIP)."""
+    def _fn_brief(s, err_prev):
+        consigne = (
+            f"Rédige un brief marketing structuré et complet pour : {s}.\n"
+            "Sections obligatoires : 1) Cible & Persona, 2) Offre & Positionnement, "
+            "3) Promesse & Bénéfices clés, 4) Prix / Garantie / Mobile Money, 5) Angles & Hooks vidéo promo, 6) Appel à l'action (CTA)."
+        )
+        if err_prev:
+            consigne += f"\n\n⚠️ Corrige absolument ce point signalé par le routeur : {err_prev}"
+        return lancer_mission(consigne, agent="marketeur")
+
+    def _fn_video(s, brief):
+        consigne = (
+            f"À partir de ce brief marketing pour « {s} », prépare le plan de montage complet et un script vidéo promo 9:16 "
+            "(hook 3s, 5 scènes courtes, sous-titres SRT suggérés, indications musique/logo et miniature) :\n\n"
+            f"{brief[:2500]}"
+        )
+        return lancer_mission(consigne, agent="monteur_video")
+
+    def _fn_landing(s, brief):
+        consigne = (
+            f"À partir de ce brief marketing pour « {s} », utilise 'Creer une page de vente HTML' ou rédige le code HTML complet "
+            "d'une landing page de vente (titre, bénéfices, prix, garantie, FAQ, paiement checkout + Mobile Money MVola/Orange/Airtel, zéro faux témoignage) :\n\n"
+            f"{brief[:2500]}"
+        )
+        res = lancer_mission(consigne, agent="codeur")
+        m_html = re.search(r"(/tmp/agence_fichiers/[^\s`'\"()]+\.html)", res)
+        return (res, m_html.group(1) if m_html else "")
+
+    def _fn_audit(s, brief, landing):
+        consigne = (
+            f"Audite la conformité (7 domaines : RGPD, droits d'auteur, mentions légales, CGV, cookies, publicité, paiement) "
+            f"de cette campagne et page de vente pour « {s} ». Donne un score /100, la liste des problèmes, "
+            f"les corrections et rappelle qu'un agent IA ne remplace pas un avocat.\n\n"
+            f"Brief :\n{brief[:1200]}\n\nLanding :\n{landing[:1200]}"
+        )
+        return lancer_mission(consigne, agent="auditeur_conformite")
+
+    flow = ma.OrchestrateurAgenceFlow(
+        sujet=sujet,
+        fn_brief=_fn_brief,
+        fn_video=_fn_video,
+        fn_landing=_fn_landing,
+        fn_audit=_fn_audit if inclure_audit else None,
+        mode=mode,
+        inclure_audit=inclure_audit,
+        on_etape=on_etape,
+        dossier_sortie=DOSSIER_FICHIERS,
+    )
+    etat = flow.executer()
+    if etat.chemin_zip and os.path.isfile(etat.chemin_zip):
+        livrer(etat.chemin_zip, f"🚀 Pack Flow ({etat.mode}) : {sujet[:120]}")
+    return etat
 
 
 # =====================================================
@@ -4010,20 +4938,39 @@ def noter_mission(agent, ordre, duree, statut, detail=""):
     })
     del JOURNAL_MISSIONS[:-100]
 
-AGENTS_VALIDES = {"codeur", "prospecteur", "community_manager", "chercheur", "marketeur", "equipe"}
+AGENTS_VALIDES = {
+    "codeur", "prospecteur", "community_manager", "chercheur", "marketeur",
+    "vendeur", "monteur_video", "analyste_youtube", "auditeur_conformite",
+    "humaniseur", "equipe",
+}
 NOMS_AGENTS = {
-    "codeur": "au Codeur", "prospecteur": "au Prospecteur", "community_manager": "au Community Manager",
-    "chercheur": "au Chercheur", "marketeur": "au Marketeur", "equipe": "à toute l'équipe",
+    "codeur": "au Codeur",
+    "prospecteur": "au Prospecteur",
+    "community_manager": "au Community Manager",
+    "chercheur": "au Chercheur",
+    "marketeur": "au Marketeur",
+    "vendeur": "à l'Agent Vente & Livraison",
+    "monteur_video": "au Monteur Vidéo",
+    "analyste_youtube": "à l'Analyste YouTube",
+    "auditeur_conformite": "à l'Auditeur Conformité",
+    "humaniseur": "à l'Humaniseur",
+    "equipe": "à toute l'équipe",
 }
 PAS_SUIVI, SIGNE_PREMIER, SIGNE_PAS, DELAI_MAX_MISSION = 5, 90, 120, 20 * 60
 
 CAPACITES = (
-    "créer des vidéos verticales avec voix off, des ebooks (PDF, EPUB, livre 3D, pack Affinity Publisher), "
-    "de petits logiciels en HTML ; accéder au dépôt GitHub (tous les agents peuvent lister et lire les fichiers, "
-    "chercher dans le code, voir les branches et commits ; le Codeur peut aussi créer, modifier ou supprimer des fichiers, "
-    "créer des branches et ouvrir des pull requests) ; chercher sur le web ; prospecter des entreprises (B2B) ; "
-    "auditer la visibilité de la boutique ; préparer des publications YouTube et TikTok (titre, hashtags) qui ne partent "
-    "qu'après ton accord ; préparer des réponses aux commentaires YouTube ; lire les ventes et les produits de la boutique Chariow."
+    "mémoire persistante CrewAI (memory=True + SQLite) ; "
+    "pack Marketing en 4 tâches avec guardrails (marché, audience /100, calendrier 14j + hooks TikTok, partenaires) ; "
+    "Vente & Livraison (page de vente HTML avec Mobile Money MVola/Orange/Airtel, SQLite, livraison PDF/EPUB SMTP & Telegram, relances J+3/J+30, stats) ; "
+    "Monteur Vidéo (FFmpeg, sous-titres SRT Whisper, coupe silences, recadrage 9:16/16:9, logo/musique, yt-dlp, miniature YouTube, vidéo verticale voix off) ; "
+    "Codeur (cycle Plan→Explore→Execute→Verify→Repair, garde-fou anti-code-incomplet, export ZIP, ebooks PDF/EPUB/3D/Affinity, logiciels HTML) ; "
+    "Orchestrateur Flow (Brief Marketing → validation → Monteur + Codeur en parallèle ou séquence → audit → ZIP) ; "
+    "accès au dépôt GitHub (lecture pour tous les agents, écriture/branches/PR pour le Codeur) ; "
+    "analyse YouTube (5 chaînes concurrentes, hooks, SEO, script 60s) ; "
+    "audit de conformité 7 domaines (RGPD, droits d'auteur, mentions légales, CGV, cookies, pub, paiement, score /100) ; "
+    "prospection B2B ; recherche web (Tavily/Serper/DuckDuckGo) ; WebsiteSearchTool (recherche ciblée à l'intérieur d'un site web) ; "
+    "Google Keyword Planner (API Google Ads volumes/CPC + repli Google Suggest gratuit + import CSV GKP) ; "
+    "préparation de publications YouTube/TikTok et réponses commentaires ; boutique Chariow."
 )
 
 
@@ -4036,7 +4983,7 @@ def choisir_agent(texte):
             n,
         )
         or re.search(r"\b(app\s+py|config\s+yaml|packages\s+txt|fiche\s+marque\s+md)\b", n)
-        or (re.search(r"\b(fichier|fichiers)\b", n) and not re.search(r"\b(prospect|prospects|csv)\b", n))
+        or (re.search(r"\b(fichier|fichiers)\b", n) and not re.search(r"\b(prospect|prospects|csv|srt|mp4|video)\b", n))
         or re.search(r"\b(bug|bugs|corrige\w*\s+le\s+code|modifie\w*\s+le\s+code)\b", n)
     )
     if est_github:
@@ -4045,6 +4992,16 @@ def choisir_agent(texte):
         ):
             return "community_manager"
         return "codeur"
+    if re.search(r"\b(conformite|rgpd|mentions legales|cgv|cookies|droit d auteur|droits d auteur|audit legal|juridique)\b", n):
+        return "auditeur_conformite"
+    if re.search(r"\b(page de vente|landing page|mvola|orange money|airtel money|mobile money|livraison|livrer|remboursement|panier abandonne|relance|smtp|webhook|commande)\b", n):
+        return "vendeur"
+    if re.search(r"\b(montage|monte|monter|ffmpeg|sous.?titre|sous.?titres|srt|silence|silences|auto.?editor|recadre|recadrer|9:16|16:9|filigrane|miniature|thumbnail|yt.?dlp)\b", n):
+        return "monteur_video"
+    if re.search(r"\b(chaine youtube|chaines youtube|concurrents youtube|analyse youtube|audit youtube|seo youtube|script 60)\b", n):
+        return "analyste_youtube"
+    if re.search(r"\b(keyword planner|mots.?cles|mot.?cle|volume de recherche|cpc|websitesearchtool|cherche\w*\s+dans\s+le\s+site|recherche\w*\s+sur\s+le\s+site)\b", n):
+        return "marketeur"
     if re.search(r"\b(ecris|redige)\b", n) and not re.search(r"\b(fais|cree|genere|produis|monte)\b", n):
         return "marketeur"
     if re.search(r"\b(video|videos|short|shorts|reel|reels|ebook|ebooks|pdf|epub|livre|logiciel|appli|application|affinity|voix off)\b", n):
@@ -4053,6 +5010,8 @@ def choisir_agent(texte):
         return "prospecteur"
     if re.search(r"\b(publie|publier|publication|hashtag|hashtags|youtube|tiktok|commentaire|commentaires|visibilite)\b", n):
         return "community_manager"
+    if re.search(r"\b(etude de marche|analyse de marche|calendrier 14|hooks tiktok|partenaires|audience)\b", n):
+        return "marketeur"
     if re.search(r"\b(recherche|recherches|cherche|tendance|tendances|analyse|etude)\b", n):
         return "chercheur"
     if re.search(r"\b(ecris|redige|texte|script|post|article|legende)\b", n):
@@ -4331,13 +5290,24 @@ def _systeme(texte, autoriser_actions=True):
         "faire une vraie recherche web d'infos récentes, enregistrer des prospects B2B, préparer une publication YouTube/TikTok), "
         "écris d'abord une courte phrase naturelle pour dire que tu t'en occupes, puis ajoute sur la DERNIÈRE ligne :\n"
         '[[ACTION:{"action":"mission","agent":"codeur","mission":"consigne claire avec le contexte"}]]\n'
-        "Agents possibles : codeur (GitHub : lire/chercher/créer/modifier/supprimer fichiers, branches, PR ; vidéo, ebook, PDF, EPUB, logiciel, Affinity), "
+        "Agents possibles : codeur (GitHub, code complet Plan→Explore→Execute→Verify→Repair, ZIP, ebook, PDF, EPUB, logiciel, Affinity), "
+        "marketeur (marché, audience, calendrier 14j, hooks TikTok, partenaires, scripts, posts), "
+        "vendeur (page de vente HTML + Mobile Money MVola/Orange/Airtel, commandes SQLite, livraison SMTP/Telegram, FAQ, remboursements, relances J+3/J+30), "
+        "monteur_video (FFmpeg, sous-titres SRT Whisper, coupe silences, recadrage 9:16/16:9, logo/musique, yt-dlp, miniature YouTube), "
+        "analyste_youtube (5 chaînes concurrentes, hooks, mots-clés SEO, script 60s), "
+        "auditeur_conformite (audit 7 domaines légaux : RGPD, droits d'auteur, mentions légales, CGV, cookies, pub, paiement, score /100), "
         "prospecteur (entreprises/clients B2B), community_manager (publication YouTube/TikTok, hashtags, commentaires, visibilité), "
-        "chercheur (recherche web, tendances, analyse), marketeur (texte long, script, post), equipe (seulement si plusieurs métiers en même temps).\n"
-        "- Pour un raccourci instantané (ventes, produits, commentaires, visibilite, prospects, github), ajoute sur la DERNIÈRE ligne :\n"
+        "chercheur (recherche web, tendances, analyse), humaniseur (réécriture naturelle), equipe (si plusieurs métiers en même temps).\n"
+        "- Pour un raccourci instantané (ventes, stats, produits, commentaires, visibilite, prospects, github, memoire, site_search, keywords) "
+        "ou un workflow guidé (marketing, flow, youtube_audit, conformite), ajoute sur la DERNIÈRE ligne :\n"
         '[[ACTION:{"action":"ventes","periode":"30j"}]]  '
-        "(périodes : aujourdhui, hier, 7j, 30j, semaine, mois, mois_dernier, annee ; "
-        "\"github\" vérifie juste la connexion et liste la racine — pour lire/chercher/modifier un fichier, utilise action \"mission\" + agent \"codeur\").\n"
+        "(ou {\"action\":\"stats\"}, {\"action\":\"memoire\",\"requete\":\"...\"}, "
+        "{\"action\":\"site_search\",\"url\":\"https://...\",\"requete\":\"...\"}, "
+        "{\"action\":\"keywords\",\"mots_cles\":\"...\",\"pays\":\"FR\",\"langue\":\"fr\"}, "
+        "{\"action\":\"marketing\",\"sujet\":\"...\"}, {\"action\":\"flow\",\"sujet\":\"...\",\"mode\":\"parallele\"}, "
+        "{\"action\":\"youtube_audit\",\"sujet\":\"...\"}, {\"action\":\"conformite\",\"sujet\":\"https://...\"} ; "
+        "périodes ventes : aujourdhui, hier, 7j, 30j, semaine, mois, mois_dernier, annee ; "
+        "\"github\" vérifie la connexion et liste la racine — pour lire/chercher/modifier un fichier, utilise action \"mission\" + agent \"codeur\").\n"
         "- RÈGLE GITHUB : le dépôt et le token sont gérés côté serveur (PyGithub en HTTPS, aucune clé SSH nécessaire). "
         "Ne demande JAMAIS le nom du dépôt, une clé SSH ni un token au patron : lance directement l'action.\n"
         "- Rien n'est publié sur YouTube/TikTok sans l'accord du patron (inutile de le répéter à chaque message).\n\n"
@@ -4431,10 +5401,66 @@ def converser(chat_id, texte, envoyer, voix=False, autoriser_actions=True):
         contexte = "\n".join(f"{m['role']} : {m['content'][:400]}" for m in hist_ctx)
         ordre = consigne + f"\n\n(Message d'origine du patron : {texte})" + (f"\n\nContexte récent :\n{contexte}" if contexte else "")
         suivre_mission(ordre, agent, envoyer, lambda sortie_m: _conclure_mission(chat_cle, sortie_m, envoyer, voix, chat_id_audio=chat_tg))
-    elif action in ("ventes", "produits", "commentaires", "visibilite", "prospects", "github"):
+    elif action in ("marketing", "flow", "youtube_audit", "conformite"):
+        sujet_w = str(d.get("sujet") or d.get("mission") or texte).strip()
+        mode_w = str(d.get("mode") or "parallele").strip().lower()
+        def _exec_workflow():
+            t0 = time.time()
+            try:
+                if action == "marketing":
+                    res_w = lancer_pack_marketing(sujet_w)
+                elif action == "youtube_audit":
+                    res_w = lancer_analyse_youtube(sujet_w)
+                elif action == "conformite":
+                    res_w = lancer_audit_conformite(sujet_w)
+                else:
+                    etat_f = lancer_orchestrateur_flow(sujet_w, mode=mode_w, on_etape=lambda m: envoyer(m))
+                    if etat_f.statut == "termine":
+                        res_w = (
+                            f"✅ Flow terminé ({etat_f.mode}) pour « {sujet_w} ».\n"
+                            f"📦 Pack ZIP : {etat_f.chemin_zip}\n\n"
+                            f"{etat_f.brief_marketing[:1200]}\n\n"
+                            "⚠️ Pense à la validation humaine avant publication ou encaissement."
+                        )
+                    else:
+                        res_w = f"⚠️ Flow arrêté : brief non validé ({etat_f.raison_brief})."
+                noter_mission(action, sujet_w, time.time() - t0, "réussie", res_w)
+                _conclure_mission(chat_cle, {"texte": res_w}, envoyer, voix, chat_id_audio=chat_tg)
+            except Exception as e:
+                noter_mission(action, sujet_w, time.time() - t0, "échec", _masquer(e))
+                _conclure_mission(chat_cle, {"erreur": e}, envoyer, voix, chat_id_audio=chat_tg)
+        threading.Thread(target=_exec_workflow, daemon=True).start()
+    elif action in ("ventes", "stats", "memoire", "site_search", "keywords", "produits", "commentaires", "visibilite", "prospects", "github"):
         try:
             if action == "ventes":
                 res = resume_ventes(str(d.get("periode") or "30j"))
+            elif action == "stats":
+                res = ma.stats_ventes_locales()
+                if CHARIOW_API_KEY:
+                    try:
+                        res += "\n\n" + resume_ventes("30j")
+                    except Exception:
+                        pass
+            elif action == "memoire":
+                req_m = str(d.get("requete") or "").strip()
+                res = f"🧠 {_statut_memoire_resume()}\n\n" + (ma.rappeler_memoire_agents(req_m, n=6) or "Aucun souvenir enregistré pour l'instant.")
+            elif action == "site_search":
+                url_ss = str(d.get("url") or "").strip()
+                req_ss = str(d.get("requete") or d.get("sujet") or "").strip()
+                res = ma.rechercher_dans_site_web(
+                    url=url_ss, requete=req_ss, telecharger_fn=_telecharger_html_brut,
+                    chercher_fn=_chercher, verif_url_fn=_url_publique,
+                    secret_fn=secret, website_tool_cls=WebsiteSearchTool,
+                )
+            elif action == "keywords":
+                mc_kw = str(d.get("mots_cles") or d.get("sujet") or texte).strip()
+                res = ma.rechercher_google_keyword_planner(
+                    mots_cles=mc_kw, secret_fn=secret,
+                    url_site=str(d.get("url") or "").strip(),
+                    pays=str(d.get("pays") or "FR").strip(),
+                    langue=str(d.get("langue") or "fr").strip(),
+                    dossier_sortie=DOSSIER_FICHIERS,
+                )
             elif action == "produits":
                 res = resume_produits()
             elif action == "commentaires":
@@ -4658,6 +5684,14 @@ async def aide_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if est_chat_proprietaire(update.effective_chat.id):
         lignes += [
             "• /github [fichier] — état du dépôt GitHub ou aperçu d'un fichier",
+            "• /marketing <offre> — pack Marketing 4 tâches + guardrails",
+            "• /flow <offre> — orchestrateur CrewAI Flow (brief → vidéo + landing → audit → ZIP)",
+            "• /youtube <niche ou url> — analyse 5 chaînes, hooks, SEO & script 60s",
+            "• /conformite <url> — audit légal 7 domaines (score /100)",
+            "• /site <url> <question> — recherche ciblée dans un site (WebsiteSearchTool)",
+            "• /keywords <mots-clés> [pays=FR] — Google Keyword Planner / Google Suggest",
+            "• /stats — statistiques ventes SQLite (+ Chariow si relié)",
+            "• /memoire [question] — mémoire persistante des agents (memory=True)",
             "• /ventes [7j|30j|mois] — ventes Chariow",
             "• /produits — produits Chariow",
             "• /commentaires — brouillons de réponses YouTube",
@@ -4817,6 +5851,169 @@ async def github_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         res = f"GitHub : {_masquer(e)}"
     await update.message.reply_text(res[:4000])
+
+
+async def _envoyer_long_telegram(msg_obj, texte):
+    for part in _decouper_message_telegram(texte, 4000):
+        await msg_obj.reply_text(part)
+
+
+async def marketing_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    offre = " ".join(context.args).strip() if context.args else ""
+    if not offre:
+        await update.message.reply_text("Utilisation : /marketing <description de ton offre ou produit>")
+        return
+    await update.message.reply_text("📣 Je lance le pack Marketing (4 tâches séquentielles + guardrails + memory=True)…")
+    try:
+        res = await asyncio.to_thread(lancer_pack_marketing, offre)
+    except Exception as e:
+        res = f"Pack Marketing impossible : {expliquer_erreur(e)}"
+    await _envoyer_long_telegram(update.message, res)
+
+
+async def flow_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    sujet = " ".join(context.args).strip() if context.args else ""
+    if not sujet:
+        await update.message.reply_text("Utilisation : /flow <offre>  (ajoute --seq pour le mode séquentiel)")
+        return
+    mode = "parallele"
+    if "--seq" in sujet:
+        mode = "sequentiel"
+        sujet = sujet.replace("--seq", "").strip()
+    cid = str(update.effective_chat.id)
+    await update.message.reply_text(f"🚀 Lancement de l'Orchestrateur Flow ({mode}) pour « {sujet} »…")
+    try:
+        etat = await asyncio.to_thread(
+            lancer_orchestrateur_flow,
+            sujet,
+            mode,
+            True,
+            lambda etape: send_telegram(etape, chat_id=cid),
+        )
+        if etat.statut == "termine":
+            res = (
+                f"✅ Flow terminé ({etat.mode}) !\n"
+                f"📦 Archive ZIP : {etat.chemin_zip}\n\n"
+                f"Extrait brief :\n{etat.brief_marketing[:1500]}\n\n"
+                "⚠️ Validation humaine recommandée avant publication ou encaissement."
+            )
+        else:
+            res = f"⚠️ Flow arrêté : brief non validé ({etat.raison_brief})."
+    except Exception as e:
+        res = f"Flow impossible : {expliquer_erreur(e)}"
+    await _envoyer_long_telegram(update.message, res)
+
+
+async def youtube_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    cible = " ".join(context.args).strip() if context.args else ""
+    if not cible:
+        await update.message.reply_text("Utilisation : /youtube <niche ou URL de chaîne YouTube>")
+        return
+    await update.message.reply_text("📺 Analyse YouTube en cours (chaînes, hooks, SEO, script 60s)…")
+    try:
+        res = await asyncio.to_thread(lancer_analyse_youtube, cible)
+    except Exception as e:
+        res = f"Analyse YouTube impossible : {expliquer_erreur(e)}"
+    await _envoyer_long_telegram(update.message, res)
+
+
+async def conformite_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    cible = " ".join(context.args).strip() if context.args else ""
+    if not cible:
+        await update.message.reply_text("Utilisation : /conformite <URL ou description du site/produit>")
+        return
+    await update.message.reply_text("⚖️ Audit de conformité en cours (7 domaines, score /100)…")
+    try:
+        res = await asyncio.to_thread(lancer_audit_conformite, cible)
+    except Exception as e:
+        res = f"Audit conformité impossible : {expliquer_erreur(e)}"
+    await _envoyer_long_telegram(update.message, res)
+
+
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    morceaux = [await asyncio.to_thread(ma.stats_ventes_locales)]
+    if CHARIOW_API_KEY:
+        try:
+            morceaux.append(await asyncio.to_thread(resume_ventes, "30j"))
+        except Exception as e:
+            morceaux.append(f"Chariow : {_masquer(e)}")
+    await _envoyer_long_telegram(update.message, "\n\n".join(morceaux))
+
+
+async def memoire_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    req = " ".join(context.args).strip() if context.args else ""
+    entete = f"🧠 Mémoire agents : {_statut_memoire_resume()}"
+    if req.lower() in ("vider", "effacer", "clear"):
+        n = await asyncio.to_thread(ma.effacer_memoire_agents)
+        await update.message.reply_text(f"{entete}\n\n🗑️ {n} souvenir(s) SQLite effacé(s).")
+        return
+    rappel = await asyncio.to_thread(ma.rappeler_memoire_agents, req, 8)
+    corps = rappel or "Aucun souvenir enregistré pour l'instant."
+    await _envoyer_long_telegram(update.message, f"{entete}\n\n{corps}")
+
+
+async def site_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    if not context.args or len(context.args) < 2:
+        await update.message.reply_text("Utilisation : /site <url> <question ou mots-clés>\nEx : /site https://exemple.com tarifs et garantie")
+        return
+    url_c = context.args[0].strip()
+    req_c = " ".join(context.args[1:]).strip()
+    await update.message.reply_text(f"🔎 Recherche dans {url_c}…")
+    try:
+        res = await asyncio.to_thread(
+            ma.rechercher_dans_site_web,
+            url_c, req_c, _telecharger_html_brut, _chercher, _url_publique, secret, WebsiteSearchTool,
+        )
+    except Exception as e:
+        res = f"WebsiteSearchTool impossible : {_masquer(e)}"
+    await _envoyer_long_telegram(update.message, res)
+
+
+async def keywords_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Utilisation : /keywords <mots-clés séparés par virgule> [pays=FR] [lang=fr] [--yt]")
+        return
+    pays, langue, yt_flag = "FR", "fr", False
+    termes = []
+    for a in context.args:
+        al = a.strip().lower()
+        if al.startswith("pays="):
+            pays = a.split("=", 1)[1].strip().upper()[:2] or "FR"
+        elif al.startswith("lang="):
+            langue = a.split("=", 1)[1].strip().lower()[:2] or "fr"
+        elif al in ("--yt", "--youtube"):
+            yt_flag = True
+        else:
+            termes.append(a)
+    graine = " ".join(termes).strip()
+    if not graine:
+        await update.message.reply_text("Indique au moins un mot-clé (ex. /keywords ebook ia, automatisation pays=MG).")
+        return
+    await update.message.reply_text(f"🔑 Recherche de mots-clés ({pays}/{langue})…")
+    try:
+        res = await asyncio.to_thread(
+            ma.rechercher_google_keyword_planner,
+            graine, secret, "", pays, langue, 25, yt_flag, False, DOSSIER_FICHIERS,
+        )
+    except Exception as e:
+        res = f"Google Keyword Planner impossible : {_masquer(e)}"
+    await _envoyer_long_telegram(update.message, res)
 
 
 async def avec_saisie(update: Update, context: ContextTypes.DEFAULT_TYPE, fonction, *args):
@@ -5037,10 +6234,18 @@ ETAT_BOT = get_etat_bot()
 
 
 def _masquer(texte):
-    """Cache les tokens sensibles (Telegram, GitHub) dans n'importe quel message d'erreur."""
+    """Cache les tokens sensibles (Telegram, GitHub, SMTP, Webhook, Tavily) dans n'importe quel message d'erreur."""
     t = str(texte)
     gh_dyn = _chercher_secret_multi(_GITHUB_TOKEN_KEYS, ("github", "git"), _GITHUB_TOKEN_SUBKEYS)
-    for tok in (TELEGRAM_TOKEN, GITHUB_TOKEN, gh_dyn):
+    extras = (
+        secret("SMTP_PASSWORD").strip(),
+        secret("WEBHOOK_SECRET").strip(),
+        secret("TAVILY_API_KEY").strip(),
+        secret("GOOGLE_ADS_DEVELOPER_TOKEN").strip(),
+        secret("GOOGLE_ADS_CLIENT_SECRET").strip(),
+        secret("GOOGLE_ADS_REFRESH_TOKEN").strip(),
+    )
+    for tok in (TELEGRAM_TOKEN, GITHUB_TOKEN, gh_dyn, *extras):
         if tok and len(tok) >= 4:
             t = t.replace(tok, "***")
     t = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot***", t)
@@ -5129,6 +6334,9 @@ def construire_application():
         ("ventes", ventes_cmd), ("produits", produits_cmd), ("prospects", prospects_cmd),
         ("visibilite", visibilite_cmd), ("commentaires", commentaires_cmd),
         ("repondre", repondre_cmd), ("ignorer", ignorer_cmd), ("github", github_cmd),
+        ("marketing", marketing_cmd), ("flow", flow_cmd), ("youtube", youtube_cmd),
+        ("conformite", conformite_cmd), ("stats", stats_cmd), ("memoire", memoire_cmd),
+        ("site", site_cmd), ("keywords", keywords_cmd), ("motscles", keywords_cmd),
     ):
         app.add_handler(CommandHandler(nom, fonction))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
@@ -5218,7 +6426,8 @@ def diagnostic_telegram():
 # --- BOT END ---
 
 
-demarrer_bot()
+if not os.environ.get("AGENCE_HEADLESS"):
+    demarrer_bot()
 
 # =====================================================
 # INTERFACE STREAMLIT : console de l'agence (onglets)
@@ -5253,12 +6462,360 @@ def _a_secret(*noms):
 
 def _lister_fichiers():
     fichiers = []
+    exclus = {"prospects.json", "proprietaire.json", "commentaires_traites.json", "memoire_chat.json", "agence.db"}
     for dossier in (DOSSIER_FICHIERS, DOSSIER_VIDEOS):
         for nom_f in os.listdir(dossier):
             chemin_f = os.path.join(dossier, nom_f)
-            if os.path.isfile(chemin_f) and nom_f not in ("prospects.json", "proprietaire.json", "commentaires_traites.json", "memoire_chat.json") and not nom_f.endswith(".tmp"):
+            if (
+                os.path.isfile(chemin_f)
+                and nom_f not in exclus
+                and not nom_f.startswith("agence.db-")
+                and not nom_f.endswith(".tmp")
+            ):
                 fichiers.append(chemin_f)
     return sorted(fichiers, key=os.path.getmtime, reverse=True)
+
+
+def _afficher_onglet_modules():
+    """Onglet dédié aux 10 modules du guide CrewAI + mémoire persistante (memory=True)."""
+    st.subheader("🚀 Modules CrewAI, Guardrails & Orchestrateur Flow")
+    st.caption(
+        f"🧠 **Mémoire active** : {_statut_memoire_resume()}  ·  "
+        "Les 3 règles d'or : spécialiste + tâches protégées par guardrails · outils gratuits · **validation humaine** avant vente/publication."
+    )
+
+    sec_flow, sec_mkt, sec_seo, sec_vente, sec_vid, sec_code, sec_yt, sec_conf, sec_mem = st.tabs([
+        "🔄 Flow", "📣 Marketing", "🔍 SEO & Sites", "💳 Vente & Livraison", "🎬 Monteur Vidéo",
+        "💻 Codeur", "📺 YouTube", "⚖️ Conformité", "🧠 Mémoire",
+    ])
+
+    with sec_flow:
+        st.markdown("**Module 5 — Orchestrateur CrewAI Flow** (`FlowState`, `@start`, `@router`, `@listen`)")
+        st.caption("Brief Marketing → validation par le routeur → Monteur Vidéo + Codeur (landing page) → Audit conformité → Pack ZIP.")
+        sujet_fl = st.text_input("Offre / produit à lancer", placeholder="Ex : E-book 30 recettes malgaches rapides à 9 €", key="flow_sujet")
+        cf1, cf2 = st.columns(2)
+        with cf1:
+            mode_fl = st.radio("Mode d'exécution", ["parallele", "sequentiel"], horizontal=True, key="flow_mode")
+        with cf2:
+            audit_fl = st.checkbox("Inclure l'audit de conformité (7 domaines)", value=True, key="flow_audit")
+        if st.button("🚀 Lancer l'Orchestrateur Flow", key="btn_lancer_flow"):
+            if not sujet_fl.strip():
+                st.warning("Décris d'abord ton offre.")
+            else:
+                logs_fl = []
+                with st.spinner(f"Exécution du Flow ({mode_fl})…"):
+                    try:
+                        etat_fl = lancer_orchestrateur_flow(sujet_fl.strip(), mode=mode_fl, inclure_audit=audit_fl, on_etape=logs_fl.append)
+                        st.session_state["dernier_flow"] = {
+                            "statut": etat_fl.statut,
+                            "raison": etat_fl.raison_brief,
+                            "etapes": list(etat_fl.etapes),
+                            "brief": etat_fl.brief_marketing,
+                            "video": etat_fl.resultat_video,
+                            "landing": etat_fl.resultat_landing,
+                            "audit": etat_fl.resultat_audit,
+                            "zip": etat_fl.chemin_zip,
+                        }
+                    except Exception as e:
+                        st.error(expliquer_erreur(e))
+        df = st.session_state.get("dernier_flow")
+        if df:
+            for et in df.get("etapes", []):
+                st.caption(et)
+            if df["statut"] == "termine":
+                st.success("Flow terminé ! ⚠️ Pense à la validation humaine avant publication ou encaissement.")
+                if df.get("zip") and os.path.isfile(df["zip"]):
+                    with open(df["zip"], "rb") as fz:
+                        st.download_button("📦 Télécharger le pack ZIP complet", fz.read(), file_name=os.path.basename(df["zip"]), key="dl_flow_zip")
+                for lbl, k_f in (("Brief Marketing", "brief"), ("Plan & Script Vidéo", "video"), ("Landing page", "landing"), ("Audit conformité", "audit")):
+                    if df.get(k_f):
+                        with st.expander(lbl):
+                            st.markdown(df[k_f])
+            else:
+                st.warning(f"Brief non validé par le routeur : {df.get('raison', '')}")
+
+    with sec_mkt:
+        st.markdown("**Module 1 — Pack Marketing séquentiel (4 tâches + 4 guardrails)**")
+        st.caption("1) Marché (5 concurrents + URL + tableau) · 2) Audience (15 créateurs + score /100) · 3) Calendrier 14j + hooks TikTok · 4) 10 partenaires + message.")
+        offre_mk = st.text_area("Décris ton offre, ta cible et ton prix", height=80, key="mkt_offre")
+        if st.button("📣 Générer le Pack Marketing", key="btn_mkt_pack"):
+            if not offre_mk.strip():
+                st.warning("Renseigne d'abord ton offre.")
+            else:
+                with st.spinner("Exécution des 4 tâches avec guardrails…"):
+                    try:
+                        st.session_state["res_mkt_pack"] = lancer_pack_marketing(offre_mk.strip())
+                    except Exception as e:
+                        st.error(expliquer_erreur(e))
+        if st.session_state.get("res_mkt_pack"):
+            st.markdown(st.session_state["res_mkt_pack"])
+
+    with sec_seo:
+        st.markdown("**🌐 WebsiteSearchTool — Recherche ciblée dans un site web**")
+        mode_ws = "CrewAI `WebsiteSearchTool` + repli crawl local" if WebsiteSearchTool is not None else "Crawl interne multi-pages + repli `site:domaine` (gratuit, sans OpenAI)"
+        st.caption(f"Moteur actif : {mode_ws}")
+        ws1, ws2 = st.columns([2, 1])
+        with ws1:
+            ws_url = st.text_input("URL du site à explorer", placeholder="https://exemple.com", key="ws_url")
+            ws_req = st.text_input("Question ou mots-clés à chercher dans ce site", placeholder="tarifs, garantie, livraison", key="ws_req")
+        with ws2:
+            ws_pages = st.number_input("Max pages explorées", min_value=1, max_value=10, value=4, step=1, key="ws_pages")
+        if st.button("🔎 Lancer WebsiteSearchTool", key="btn_ws_search"):
+            if not ws_url.strip() or not ws_req.strip():
+                st.warning("Indique l'URL du site et ta requête.")
+            else:
+                with st.spinner("Exploration du site…"):
+                    try:
+                        st.session_state["res_ws"] = ma.rechercher_dans_site_web(
+                            url=ws_url.strip(), requete=ws_req.strip(),
+                            telecharger_fn=_telecharger_html_brut, chercher_fn=_chercher,
+                            verif_url_fn=_url_publique, secret_fn=secret,
+                            website_tool_cls=WebsiteSearchTool, max_pages=int(ws_pages),
+                        )
+                    except Exception as e:
+                        st.error(_masquer(e))
+        if st.session_state.get("res_ws"):
+            st.markdown(st.session_state["res_ws"])
+
+        st.divider()
+        st.markdown("**🔑 Google Keyword Planner — Idées de mots-clés SEO, volumes & CPC**")
+        gads_ok = ma.google_ads_est_configure(secret)
+        st.caption(
+            "✅ **API Google Ads connectée** (volumes mensuels, concurrence et CPC réels)."
+            if gads_ok
+            else "⚪ API Google Ads non configurée : mode gratuit **Google Suggest** (sans volumes inventés) + **import CSV Google Keyword Planner** ci-dessous."
+        )
+        kw_graines = st.text_input("Mots-clés (séparés par des virgules)", placeholder="ebook ia, agent crewai, automatisation", key="kw_graines")
+        kw_url = st.text_input("URL de site/page optionnelle (API Google Ads)", placeholder="https://exemple.com", key="kw_url")
+        kc1, kc2, kc3, kc4 = st.columns(4)
+        with kc1:
+            kw_pays = st.selectbox("Pays", sorted(ma.GOOGLE_ADS_GEO_IDS.keys()), index=sorted(ma.GOOGLE_ADS_GEO_IDS.keys()).index("FR"), key="kw_pays")
+        with kc2:
+            kw_lang = st.selectbox("Langue", sorted(ma.GOOGLE_ADS_LANG_IDS.keys()), index=sorted(ma.GOOGLE_ADS_LANG_IDS.keys()).index("fr"), key="kw_lang")
+        with kc3:
+            kw_max = st.number_input("Max idées", min_value=5, max_value=100, value=25, step=5, key="kw_max")
+        with kc4:
+            kw_yt = st.checkbox("Inclure YouTube Suggest", value=False, key="kw_yt")
+        kw_csv = st.checkbox("Exporter un fichier CSV", value=True, key="kw_csv")
+        if st.button("📊 Chercher des mots-clés", key="btn_kw_planner"):
+            if not kw_graines.strip() and not kw_url.strip():
+                st.warning("Entre au moins un mot-clé ou une URL.")
+            else:
+                with st.spinner("Recherche Google Keyword Planner…"):
+                    try:
+                        res_kw = ma.rechercher_google_keyword_planner(
+                            mots_cles=kw_graines.strip(), secret_fn=secret, url_site=kw_url.strip(),
+                            pays=kw_pays, langue=kw_lang, max_resultats=int(kw_max),
+                            inclure_youtube=bool(kw_yt), exporter_csv=bool(kw_csv),
+                            dossier_sortie=DOSSIER_FICHIERS,
+                        )
+                        st.session_state["res_kw"] = res_kw
+                        m_c = re.search(r"(/tmp/agence_fichiers/keywords_[^\s`'\"()]+\.csv)", res_kw)
+                        st.session_state["res_kw_csv"] = m_c.group(1) if m_c else ""
+                    except Exception as e:
+                        st.error(_masquer(e))
+        if st.session_state.get("res_kw"):
+            st.markdown(st.session_state["res_kw"])
+            ch_kc = st.session_state.get("res_kw_csv", "")
+            if ch_kc and os.path.isfile(ch_kc):
+                with open(ch_kc, "rb") as fkc:
+                    st.download_button("⬇️ Télécharger le CSV mots-clés", fkc.read(), file_name=os.path.basename(ch_kc), mime="text/csv", key="dl_kw_csv")
+
+        with st.expander("📥 Importer un export CSV officiel de Google Keyword Planner (100 % gratuit)"):
+            st.caption("Exporte tes idées en CSV depuis ads.google.com/aw/keywordplanner/home (UTF-16 ou UTF-8, FR ou EN) et dépose le fichier ici.")
+            up_gkp = st.file_uploader("Fichier CSV Google Keyword Planner", type=["csv", "tsv", "txt"], key="up_gkp_csv")
+            if up_gkp is not None:
+                st.markdown(ma.analyser_csv_keyword_planner(up_gkp.getvalue(), max_lignes=40))
+
+    with sec_vente:
+        st.markdown("**Module 2 — Vente & Livraison automatique (SQLite, HTML, Mobile Money, SMTP & Telegram)**")
+        st.warning("⚠️ Validation humaine obligatoire avant encaissement réel ou livraison définitive.")
+        st.text(ma.stats_ventes_locales())
+        with st.expander("🖥️ Créer une page de vente HTML (Checkout + MVola / Orange / Airtel)"):
+            pv_titre = st.text_input("Titre de l'offre", key="pv_titre")
+            pv_st = st.text_input("Sous-titre / promesse", key="pv_st")
+            pv_prix = st.text_input("Prix affiché", value="19 € / 90 000 Ar", key="pv_prix")
+            pv_ben = st.text_area("Bénéfices (un par ligne)", height=90, key="pv_ben")
+            pv_gar = st.text_input("Garantie", value="Satisfait ou remboursé sous 14 jours selon nos CGV.", key="pv_gar")
+            pv_faq = st.text_area("FAQ (format Question::Réponse, une par ligne)", height=70, key="pv_faq")
+            pv_link = st.text_input("Lien de paiement (Chariow / Stripe / autre)", value=secret("LIEN_CHECKOUT"), key="pv_link")
+            if st.button("✨ Générer la page de vente HTML", key="btn_pv_html"):
+                if not pv_titre.strip():
+                    st.warning("Ajoute un titre.")
+                else:
+                    ch_pv = ma.fabriquer_page_vente_html(
+                        titre=pv_titre.strip(),
+                        sous_titre=pv_st.strip(),
+                        prix=pv_prix.strip(),
+                        benefices=[x.strip(" -•") for x in pv_ben.splitlines() if x.strip()] or ["Accès immédiat"],
+                        garantie=pv_gar.strip(),
+                        faq=_parse_lignes_paires(pv_faq),
+                        lien_checkout=pv_link.strip(),
+                        mvola=secret("MVOLA_NUMERO").strip(),
+                        orange_money=secret("ORANGE_MONEY_NUMERO").strip(),
+                        airtel_money=secret("AIRTEL_MONEY_NUMERO").strip(),
+                        contact_email=secret("CONTACT_EMAIL").strip(),
+                        nom_marque=secret("NOM_MARQUE", "Mon Agence").strip() or "Mon Agence",
+                        dossier_sortie=DOSSIER_FICHIERS,
+                    )
+                    st.success(f"Page créée : `{ch_pv}`")
+                    with open(ch_pv, "rb") as fpv:
+                        st.download_button("⬇️ Télécharger la page HTML", fpv.read(), file_name=os.path.basename(ch_pv), mime="text/html", key="dl_pv_html")
+        with st.expander("🧾 Enregistrer / confirmer / livrer une commande SQLite"):
+            vc1, vc2, vc3 = st.columns(3)
+            with vc1:
+                v_prod = st.text_input("Produit", key="v_prod")
+                v_nom = st.text_input("Nom client", key="v_nom")
+            with vc2:
+                v_mnt = st.number_input("Montant", min_value=0.0, value=19.0, step=1.0, key="v_mnt")
+                v_email = st.text_input("Email client", key="v_email")
+            with vc3:
+                v_dev = st.selectbox("Devise", ["EUR", "MGA", "USD", "XOF"], key="v_dev")
+                v_moy = st.selectbox("Paiement", ["mvola", "orange_money", "airtel_money", "checkout", "virement"], key="v_moy")
+            v_tg = st.text_input("Chat ID Telegram client (optionnel)", key="v_tg")
+            if st.button("➕ Enregistrer (en attente de validation)", key="btn_add_vente") and v_prod.strip():
+                vente_v = ma.enregistrer_vente_local(
+                    produit_nom=v_prod.strip(), montant=float(v_mnt), devise=v_dev,
+                    client_nom=v_nom.strip(), client_email=v_email.strip(),
+                    client_telegram=v_tg.strip(), moyen_paiement=v_moy, statut="en_attente",
+                )
+                st.success(f"Commande enregistrée : `{vente_v['reference']}`")
+                st.rerun()
+            ventes_l = ma.lister_ventes_locales(20)
+            if ventes_l:
+                st.dataframe(ventes_l)
+                ref_liv = st.text_input("Référence à confirmer et livrer", key="ref_liv")
+                fich_liv = st.text_input("Chemin fichier PDF/EPUB à joindre (optionnel)", key="fich_liv")
+                cl1, cl2 = st.columns(2)
+                with cl1:
+                    if st.button("✅ Valider paiement & livrer (SMTP/Telegram)", key="btn_liv_v") and ref_liv.strip():
+                        st.info(ma.confirmer_et_livrer_vente(ref_liv.strip(), fich_liv.strip(), secret, send_telegram_document, send_telegram))
+                with cl2:
+                    if st.button("↩️ Marquer remboursée", key="btn_remb_v") and ref_liv.strip():
+                        st.warning(ma.marquer_remboursement_local(ref_liv.strip(), "Demande client"))
+        rel = ma.relances_clients_dues()
+        st.caption(f"Relances dues : **{len(rel['j3'])}** avis J+3 · **{len(rel['j30'])}** fidélité J+30 · **{len(rel['paniers'])}** paniers abandonnés.")
+
+    with sec_vid:
+        st.markdown("**Module 3 — Agent Monteur Vidéo (FFmpeg, Whisper SRT, auto-editor, 9:16/16:9, Miniature Pillow)**")
+        st.info("ℹ️ Note CPU : Streamlit Community Cloud a un CPU limité. Pour les vidéos longues (> 2–3 min), préfère un VPS.")
+        dispo = ma.outils_video_disponibles()
+        st.caption("Outils détectés : " + " · ".join(f"{'✅' if ok else '⚪'} {k}" for k, ok in dispo.items()))
+        up_vid = st.file_uploader("Importer une vidéo MP4/MOV/MKV", type=["mp4", "mov", "mkv", "webm"], key="up_montage_vid")
+        if up_vid is not None:
+            ch_src = os.path.join(DOSSIER_VIDEOS, os.path.basename(up_vid.name))
+            with open(ch_src, "wb") as fv:
+                fv.write(up_vid.getvalue())
+            st.success(f"Vidéo chargée : `{ch_src}`")
+            b1, b2, b3, b4 = st.columns(4)
+            with b1:
+                if st.button("🔎 FFprobe", key="btn_v_probe"):
+                    st.text(ma.analyser_video_ffprobe(ch_src))
+            with b2:
+                if st.button("📝 Sous-titres SRT", key="btn_v_srt"):
+                    try:
+                        srt = ma.transcrire_video_srt(ch_src, os.environ.get("GROQ_API_KEY", ""), DOSSIER_VIDEOS)
+                        st.success(f"SRT : `{srt}`")
+                    except Exception as e:
+                        st.error(_masquer(e))
+            with b3:
+                if st.button("✂️ Couper silences", key="btn_v_sil"):
+                    try:
+                        out_s = ma.couper_silences_video(ch_src, dossier_sortie=DOSSIER_VIDEOS)
+                        st.success(f"Créé : `{out_s}`")
+                    except Exception as e:
+                        st.error(_masquer(e))
+            with b4:
+                if st.button("📱 Recadrer 9:16", key="btn_v_916"):
+                    try:
+                        out_c = ma.recadrer_video_format(ch_src, "9:16", DOSSIER_VIDEOS)
+                        st.success(f"Créé : `{out_c}`")
+                    except Exception as e:
+                        st.error(_masquer(e))
+        with st.expander("🖼️ Créer une miniature YouTube HD (1280×720)"):
+            mt_t = st.text_input("Titre de la miniature", key="mt_titre")
+            mt_st = st.text_input("Sous-titre (optionnel)", key="mt_st")
+            mt_c = st.color_picker("Couleur de fond", value="#1e293b", key="mt_col")
+            if st.button("🎨 Générer la miniature", key="btn_mt") and mt_t.strip():
+                try:
+                    ch_m = ma.creer_miniature_video(mt_t.strip(), mt_st.strip(), mt_c, DOSSIER_VIDEOS)
+                    st.image(ch_m)
+                    with open(ch_m, "rb") as fm:
+                        st.download_button("⬇️ Télécharger PNG", fm.read(), file_name=os.path.basename(ch_m), mime="image/png", key="dl_mt")
+                except Exception as e:
+                    st.error(_masquer(e))
+
+    with sec_code:
+        st.markdown("**Module 4 — Agent Codeur (Plan → Explore → Execute → Verify → Repair)**")
+        st.caption("Guardrail anti-code-incomplet : refuse `TODO`, `...`, fonctions vides et livrables < 300 caractères. Skills CrewAI : `npx skills add crewaiinc/skills`.")
+        dem_code = st.text_area("Décris le projet ou la modification technique", height=90, key="dem_code_m4")
+        if st.button("💻 Lancer le cycle complet Codeur", key="btn_code_m4") and dem_code.strip():
+            with st.spinner("Cycle Plan → Explore → Execute → Verify → Repair…"):
+                try:
+                    st.session_state["res_code_m4"] = lancer_projet_codeur(dem_code.strip())
+                except Exception as e:
+                    st.error(expliquer_erreur(e))
+        if st.session_state.get("res_code_m4"):
+            st.markdown(st.session_state["res_code_m4"])
+        with st.expander("🧪 Tester le vérificateur anti-code-incomplet sur un script Python"):
+            snip = st.text_area("Code Python", height=120, key="snip_py")
+            if st.button("Vérifier ce code", key="btn_verif_py") and snip.strip():
+                st.text(ma.verifier_code_python(snip))
+
+    with sec_yt:
+        st.markdown("**Module 7 — Analyse YouTube & SEO (5 chaînes, hooks, script 60s)**")
+        yt_cible = st.text_input("Niche ou URL(s) de chaînes YouTube", placeholder="Ex : productivité IA francophone", key="yt_cible_m7")
+        yt_offre = st.text_input("Offre / e-book à promouvoir (optionnel)", key="yt_offre_m7")
+        if st.button("📺 Lancer l'analyse YouTube", key="btn_yt_m7") and yt_cible.strip():
+            with st.spinner("Analyse des chaînes concurrentes, hooks et SEO…"):
+                try:
+                    st.session_state["res_yt_m7"] = lancer_analyse_youtube(yt_cible.strip(), yt_offre.strip())
+                except Exception as e:
+                    st.error(expliquer_erreur(e))
+        if st.session_state.get("res_yt_m7"):
+            st.markdown(st.session_state["res_yt_m7"])
+
+    with sec_conf:
+        st.markdown("**Module 8 — Audit de conformité (7 domaines, score /100)**")
+        st.caption("RGPD · Droits d'auteur · Mentions légales · CGV · Cookies · Publicité · Paiement. ⚠️ Ne remplace pas un avocat.")
+        cf_url = st.text_input("URL ou description du site / produit à auditer", placeholder="https://exemple.com", key="conf_url_m8")
+        if st.button("⚖️ Lancer l'audit de conformité", key="btn_conf_m8") and cf_url.strip():
+            with st.spinner("Scan technique et audit des 7 domaines…"):
+                try:
+                    st.session_state["res_conf_m8"] = lancer_audit_conformite(cf_url.strip())
+                except Exception as e:
+                    st.error(expliquer_erreur(e))
+        if st.session_state.get("res_conf_m8"):
+            st.markdown(st.session_state["res_conf_m8"])
+        hist_conf = ma.lister_audits_conformite(10)
+        if hist_conf:
+            with st.expander(f"Historique des audits ({len(hist_conf)})"):
+                st.dataframe(hist_conf)
+
+    with sec_mem:
+        st.markdown("**Mémoire persistante des agents (`memory=True` + SQLite)**")
+        st.info(_statut_memoire_resume())
+        mc1, mc2 = st.columns([2, 1])
+        with mc1:
+            q_mem = st.text_input("Rechercher un souvenir", key="q_mem_ag")
+        with mc2:
+            if st.button("🗑️ Vider mémoire SQLite", key="btn_clear_mem"):
+                n_del = ma.effacer_memoire_agents()
+                st.success(f"{n_del} souvenir(s) supprimé(s).")
+                st.rerun()
+        if q_mem.strip():
+            st.text(ma.rappeler_memoire_agents(q_mem.strip(), n=10) or "Aucun résultat.")
+        souv = ma.lister_memoire_agents(30)
+        if souv:
+            st.dataframe(souv)
+        else:
+            st.caption("Aucun souvenir SQLite enregistré pour le moment.")
+        with st.expander("➕ Ajouter une note manuelle dans la mémoire des agents"):
+            nm_s = st.text_input("Sujet", key="nm_sujet")
+            nm_c = st.text_area("Contenu à retenir", height=80, key="nm_contenu")
+            if st.button("Mémoriser", key="btn_nm_save") and nm_s.strip() and nm_c.strip():
+                st.success(ma.memoriser_agent("patron", nm_s.strip(), nm_c.strip()))
+                st.rerun()
 
 
 # ---------- barre latérale : l'essentiel d'un coup d'œil ----------
@@ -5268,8 +6825,12 @@ with st.sidebar:
     st.markdown("**Connexions**")
     for libelle_c, ok_c in (
         ("IA (Groq)", _a_secret("GROQ_API_KEY")),
+        ("Mémoire (memory=True)", bool(ma.options_memoire_crew(secret).get("memory"))),
         ("Telegram (bot)", bool(TELEGRAM_TOKEN)),
         ("GitHub", github_est_configure()),
+        ("Tavily (web)", _a_secret("TAVILY_API_KEY")),
+        ("Keyword Planner (Google Ads)", ma.google_ads_est_configure(secret)),
+        ("Email SMTP", _a_secret("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD")),
         ("YouTube", _a_secret("YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN")),
         ("TikTok", _a_secret("TIKTOK_ACCESS_TOKEN") or _a_secret("TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET", "TIKTOK_REFRESH_TOKEN")),
         ("Chariow", _a_secret("CHARIOW_API_KEY")),
@@ -5282,11 +6843,14 @@ with st.sidebar:
     st.metric("En attente de ton accord", len(PENDING) + len(PENDING_REP))
     if ETAT_MISSION.get("debut"):
         st.caption(f"Dernière mission : {ETAT_MISSION['agent']} · {ETAT_MISSION['etape']}")
-    st.caption("Si le site dort, le bot dort : ouvre cette page pour le réveiller.")
+    st.caption("Pour un bot 24h/24 sans veille, lance `python bot_telegram.py` sur un VPS / Railway / Render.")
 
-t_chat, t_valid, t_prod, t_shop, t_conn, t_know, t_journal = st.tabs(
-    ["💬 Équipe", "✅ Validations", "📁 Production", "🛒 Boutique", "🔌 Connexions", "📘 Connaissances", "📜 Journal"]
+t_chat, t_modules, t_valid, t_prod, t_shop, t_conn, t_know, t_journal = st.tabs(
+    ["💬 Équipe", "🚀 Modules & Flow", "✅ Validations", "📁 Production", "🛒 Boutique", "🔌 Connexions", "📘 Connaissances", "📜 Journal"]
 )
+
+with t_modules:
+    _afficher_onglet_modules()
 
 # ---------- 💬 Équipe ----------
 with t_chat:
@@ -5712,7 +7276,25 @@ with t_conn:
         'GITHUB_LECTURE_SEULE = "non"          # "oui" pour bloquer toute écriture des agents\n'
         'YT_PRIVACY = "public"                 # ou "private" / "unlisted"\n'
         'YT_CONTENU_IA = "non"                 # "oui" si contenu IA réaliste\n'
-        'LLM_AGENTS = "groq"                   # "mix" = Groq + Gemini + OpenRouter\n'
+        'LLM_AGENTS = "groq"                   # "groq", "ollama" (local) ou "mix" (Groq + Gemini + OpenRouter)\n'
+        'OLLAMA_BASE_URL = ""                  # optionnel en local : "http://localhost:11434"\n'
+        'CREWAI_MEMORY = "oui"                 # active memory=True + mémoire SQLite persistante\n'
+        'TAVILY_API_KEY = ""                   # optionnel : 1 000 recherches gratuites/mois (sinon DuckDuckGo)\n'
+        'GOOGLE_ADS_DEVELOPER_TOKEN = ""       # optionnel : API Google Keyword Planner (volumes/CPC réels)\n'
+        'GOOGLE_ADS_CLIENT_ID = ""             # sinon repli gratuit Google Suggest + import CSV GKP\n'
+        'GOOGLE_ADS_CLIENT_SECRET = ""\n'
+        'GOOGLE_ADS_REFRESH_TOKEN = ""\n'
+        'GOOGLE_ADS_CUSTOMER_ID = ""           # ex. "123-456-7890" (sans compte test si volumes exacts)\n'
+        'GOOGLE_ADS_LOGIN_CUSTOMER_ID = ""     # optionnel : ID compte administrateur MCC\n'
+        'YT_API_KEY = ""                       # optionnel : YouTube Data API v3 (analyse concurrents)\n'
+        'MVOLA_NUMERO = ""                     # Mobile Money affiché sur les pages de vente HTML\n'
+        'ORANGE_MONEY_NUMERO = ""\n'
+        'AIRTEL_MONEY_NUMERO = ""\n'
+        'SMTP_HOST = ""                        # livraison auto PDF/EPUB par email (ex. smtp.gmail.com)\n'
+        'SMTP_PORT = "587"\n'
+        'SMTP_USER = ""\n'
+        'SMTP_PASSWORD = ""\n'
+        'WEBHOOK_SECRET = ""                   # optionnel : HMAC-SHA256 pour bot_telegram.py /webhook/paiement\n'
         'REPONSE_VOCALE = "voix"               # "voix" (sur vocal), "toujours" ou "non" (réglable via /voix)\n'
         'ECHO_VOCAL = "non"                    # "oui" pour afficher le texte transcrit des vocaux\n'
         'LANGUE_VOCAL = ""                     # vide = détection auto (français, malgache, anglais...)\n'
