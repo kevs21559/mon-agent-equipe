@@ -16,6 +16,7 @@ import json
 import html
 import uuid
 import asyncio
+import contextvars
 import threading
 import textwrap
 import requests
@@ -150,9 +151,11 @@ GITHUB_TOKEN = _chercher_secret_multi(_GITHUB_TOKEN_KEYS, ("github", "git"), _GI
 GITHUB_REPO = _chercher_secret_multi(_GITHUB_REPO_KEYS, ("github", "git"), _GITHUB_REPO_SUBKEYS)
 GITHUB_BRANCH = _chercher_secret_multi(_GITHUB_BRANCH_KEYS, ("github", "git"), _GITHUB_BRANCH_SUBKEYS)
 
+MODEL_GROQ_SECOURS_DEFAUT = "groq/llama-3.3-70b-versatile"
+
 MODELES = {
-    "groq": secret("MODEL_GROQ", "groq/openai/gpt-oss-120b"),
-    "gemini": secret("MODEL_GEMINI", "gemini/gemini-3.8-flash"),
+    "groq": secret("MODEL_GROQ", "groq/llama-3.3-70b-versatile"),
+    "gemini": secret("MODEL_GEMINI", "gemini/gemini-2.0-flash"),
     "openrouter": secret("MODEL_OPENROUTER", "openrouter/openrouter/free"),
     "ollama": secret("MODEL_OLLAMA", "ollama/llama3.1"),
 }
@@ -213,16 +216,17 @@ def oublier_proprietaire():
 # =====================================================
 # MODÈLES
 # =====================================================
-def get_llm(fournisseur="groq", temp=0.2):
+def get_llm(fournisseur="groq", temp=0.2, modele_force=None):
+    modele = (modele_force or MODELES[fournisseur]).strip()
     if fournisseur == "ollama":
         base_url = secret("OLLAMA_BASE_URL", "http://localhost:11434").strip() or "http://localhost:11434"
-        return LLM(model=MODELES["ollama"], temperature=temp, base_url=base_url)
+        return LLM(model=modele, temperature=temp, base_url=base_url)
     cles = {
         "groq": os.environ.get("GROQ_API_KEY"),
         "gemini": os.environ.get("GEMINI_API_KEY"),
         "openrouter": os.environ.get("OPENROUTER_API_KEY"),
     }
-    return LLM(model=MODELES[fournisseur], temperature=temp, api_key=cles[fournisseur])
+    return LLM(model=modele, temperature=temp, api_key=cles[fournisseur])
 
 
 # =====================================================
@@ -2220,12 +2224,25 @@ def _brouillon_reponse(com):
         {"role": "user", "content": f"Vidéo : {com['video']}\nAuteur : {com['auteur']}\nCommentaire : {com['texte'][:800]}"},
     ]
     derniere = None
+    secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
     for fournisseur in ("groq", "gemini"):
         try:
             sortie = get_llm(fournisseur, 0.4).call(messages)
             return str(sortie).strip().strip('"«» ')[:500]
         except Exception as e:
             derniere = e
+            if fournisseur == "groq" and ma.est_erreur_tool_use(e):
+                try:
+                    msgs_txt = _messages_sans_outils(messages)
+                    llm_sec = (
+                        get_llm("groq", 0.4, modele_force=secours_groq)
+                        if secours_groq != MODELES["groq"]
+                        else get_llm("groq", 0.4)
+                    )
+                    sortie = llm_sec.call(msgs_txt)
+                    return str(sortie).strip().strip('"«» ')[:500]
+                except Exception as e2:
+                    derniere = e2
     raise RuntimeError(f"Brouillon impossible : {derniere}")
 
 
@@ -2858,8 +2875,10 @@ def _peut_lire_local(repo_brut="", branche=""):
         return False
 
 
-def _ctx_github():
-    """Bloc de contexte injecté à Nova et aux agents pour éviter qu'ils ne demandent repo, token ou clé SSH."""
+def _ctx_github(avec_outils=True):
+    """Bloc de contexte injecté aux agents (avec_outils=True) ou à Nova / Responsable (avec_outils=False).
+    Important : quand aucun outil natif n'est attaché (Nova, manager CrewAI), ne JAMAIS dire au modèle
+    d'appeler directement un outil GitHub, sinon Groq renvoie `tool_use_failed` (`Tool choice is none`)."""
     token, repo_brut, cfg_branche = _github_config()
     try:
         nom_label = _normaliser_nom_repo(repo_brut) if repo_brut else ""
@@ -2868,6 +2887,14 @@ def _ctx_github():
     if token and nom_label:
         br_txt = f" (branche configurée : {cfg_branche})" if cfg_branche else " (branche par défaut)"
         mode_txt = "lecture seule" if _github_lecture_seule() else "lecture pour tous + écriture pour le Codeur"
+        if not avec_outils:
+            return (
+                f"\n\nACCÈS GITHUB : ACTIF côté serveur sur le dépôt « {nom_label} »{br_txt} · {mode_txt}. "
+                "IMPORTANT : le nom du dépôt et le token HTTPS (PyGithub) sont DÉJÀ configurés ; "
+                "AUCUNE clé SSH n'est nécessaire. Ne demande JAMAIS au patron le nom du dépôt, un token, un mot de passe ni une clé SSH. "
+                "Tu n'as PAS d'outil GitHub natif sur cet appel : n'émets JAMAIS d'appel de fonction/outil JSON GitHub "
+                "(délègue à un spécialiste ou utilise une balise texte [[ACTION:...]] selon ton rôle)."
+            )
         return (
             f"\n\nACCÈS GITHUB : ACTIF sur le dépôt « {nom_label} »{br_txt} · {mode_txt}. "
             "IMPORTANT : le nom du dépôt et le token HTTPS (PyGithub) sont DÉJÀ configurés côté serveur ; "
@@ -2876,6 +2903,14 @@ def _ctx_github():
             "(« Lister les fichiers GitHub », « Lire un fichier GitHub », « Chercher dans le depot GitHub », etc.)."
         )
     if nom_label:
+        if not avec_outils:
+            return (
+                f"\n\nACCÈS GITHUB : dépôt « {nom_label} » détecté (lecture disponible ; le secret GITHUB_TOKEN manque encore dans Streamlit "
+                "pour écrire/committer ou accéder à un dépôt privé distant). "
+                "IMPORTANT : AUCUNE clé SSH n'est nécessaire (connexion HTTPS par token uniquement). "
+                "Tu n'as PAS d'outil GitHub natif sur cet appel : n'émets JAMAIS d'appel de fonction/outil JSON GitHub "
+                "(délègue à un spécialiste ou utilise une balise texte [[ACTION:...]] selon ton rôle)."
+            )
         return (
             f"\n\nACCÈS GITHUB : dépôt « {nom_label} » détecté (lecture disponible ; le secret GITHUB_TOKEN manque encore dans Streamlit "
             "pour écrire/committer ou accéder à un dépôt privé distant). "
@@ -4183,14 +4218,77 @@ REGLE_STRICTE = (
 )
 
 
+_LLM_FORCE_CTX = contextvars.ContextVar("_LLM_FORCE_CTX", default=None)
+_MAX_ITER_FORCE_CTX = contextvars.ContextVar("_MAX_ITER_FORCE_CTX", default=None)
+
+
+def _max_iter_agent():
+    force = _MAX_ITER_FORCE_CTX.get()
+    if force is not None:
+        return int(force)
+    try:
+        val = int(secret("AGENT_MAX_ITER", "15") or 15)
+    except Exception:
+        val = 15
+    return max(5, min(val, 30))
+
+
 def _llm_agent(fournisseur, temp):
     """Par défaut tous les agents utilisent Groq (un seul fournisseur = moins de pannes). LLM_AGENTS = 'ollama' utilise Ollama local ; 'mix' rétablit Gemini et OpenRouter."""
+    force = _LLM_FORCE_CTX.get()
+    if force is not None:
+        prov_f, mod_f = force
+        if mod_f and mod_f != MODELES.get(prov_f):
+            return get_llm(prov_f, temp, modele_force=mod_f)
+        return get_llm(prov_f, temp)
     mode = secret("LLM_AGENTS", "groq").strip().lower()
     if mode == "ollama":
         return get_llm("ollama", temp)
     if mode != "mix":
         fournisseur = "groq"
     return get_llm(fournisseur, temp)
+
+
+def _candidats_secours_tool_use():
+    """Liste ordonnée de replis ((fournisseur, modele) | None, sans_memoire, max_iter) après un `tool_use_failed`."""
+    secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
+    groq_actuel = (MODELES.get("groq") or "").strip()
+    a_groq = bool(os.environ.get("GROQ_API_KEY", "").strip())
+    a_gemini = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+    a_or = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+    candidats = []
+    if a_groq and secours_groq != groq_actuel:
+        candidats.append((("groq", secours_groq), False, 18))
+    if a_gemini:
+        candidats.append((("gemini", MODELES["gemini"]), False, 18))
+    if a_or:
+        candidats.append((("openrouter", MODELES["openrouter"]), False, 18))
+    if a_groq:
+        candidats.append((("groq", secours_groq), True, 20))
+    if not candidats:
+        candidats.append((None, True, 20))
+    return candidats
+
+
+def _executer_crew_robuste(fabrique_run):
+    """Exécute un workflow CrewAI et bascule automatiquement sur un modèle de secours en cas de `tool_use_failed` Groq."""
+    try:
+        return fabrique_run(False)
+    except Exception as err_orig:
+        if not ma.est_erreur_tool_use(err_orig):
+            raise
+        for force_llm, sans_mem, max_it in _candidats_secours_tool_use():
+            tok_llm = _LLM_FORCE_CTX.set(force_llm) if force_llm is not None else None
+            tok_it = _MAX_ITER_FORCE_CTX.set(max_it)
+            try:
+                return fabrique_run(sans_mem)
+            except Exception:
+                continue
+            finally:
+                if tok_llm is not None:
+                    _LLM_FORCE_CTX.reset(tok_llm)
+                _MAX_ITER_FORCE_CTX.reset(tok_it)
+        raise err_orig
 
 
 def creer_tous_agents():
@@ -4201,7 +4299,9 @@ def creer_tous_agents():
         backstory=(
             "Tu es le chef. Tu ne fais pas le travail, tu coordonnes tes spécialistes (Chercheur, Marketeur, Vendeur, "
             "Monteur Vidéo, Codeur, Prospecteur, Humaniseur, Community Manager, Analyste YouTube, Auditeur Conformité). "
-            "Tous tes agents peuvent consulter le dépôt GitHub (lister, lire, chercher, voir commits/branches) et utiliser la mémoire persistante ; "
+            "IMPORTANT : tu n'as AUCUN outil direct (ni GitHub, ni web, ni fichier). "
+            "N'émets JAMAIS d'appel de fonction/outil JSON toi-même : délègue toujours l'exécution à tes spécialistes ou réponds en texte clair. "
+            "Tous tes spécialistes peuvent consulter le dépôt GitHub (lister, lire, chercher, voir commits/branches) et utiliser la mémoire persistante ; "
             "le Codeur est le seul qui peut créer, modifier ou supprimer des fichiers GitHub, créer des branches et ouvrir des pull requests. "
             "Règle d'or : validation humaine obligatoire avant encaissement, livraison massive ou publication. "
             f"{REGLE_STRICTE}"
@@ -4441,19 +4541,24 @@ def creer_tous_agents():
         "analyste_youtube": analyste_youtube,
         "auditeur_conformite": auditeur_conformite,
     }
-    travailleurs = [ag for k, ag in tous.items() if k != "responsable"]
-    for ag in travailleurs:
+    max_it = _max_iter_agent()
+    for ag in tous.values():
         try:
-            ag.max_iter = 10  # évite les boucles sans fin
+            ag.max_iter = max_it  # assez large pour éviter les coupures tool_choice=none prématurées
+        except Exception:
+            pass
+        try:
+            ag.max_retry_limit = 2
         except Exception:
             pass
     ctx = _ctx_marque()
     if ctx:
         for k in ("marketeur", "vendeur", "monteur_video", "prospecteur", "humaniseur", "codeur", "community_manager", "analyste_youtube"):
             tous[k].backstory = tous[k].backstory + ctx
-    ctx_gh = _ctx_github()
-    for ag in tous.values():
-        ag.backstory = ag.backstory + ctx_gh
+    ctx_gh_outils = _ctx_github(avec_outils=True)
+    ctx_gh_manager = _ctx_github(avec_outils=False)
+    for k, ag in tous.items():
+        ag.backstory = ag.backstory + (ctx_gh_manager if k == "responsable" else ctx_gh_outils)
     return tous
 
 
@@ -4472,48 +4577,52 @@ def creer_agents():
 
 
 def _lancer_equipe(ordre_du_patron, options=None):
-    tous = creer_tous_agents()
     mem_ctx = _bloc_memoire_agents(ordre_du_patron)
-    tache = Task(
-        description=(
-            f"Réalise la mission suivante demandée par le patron : {ordre_du_patron}{mem_ctx}\n\n"
-            "Méthode : le Marketeur élabore stratégie/scripts, l'Humaniseur réécrit TOUT texte destiné au public, "
-            "le Vendeur gère pages de vente HTML (Mobile Money MVola/Orange/Airtel), SQLite et livraisons SMTP/Telegram, "
-            "le Monteur Vidéo gère FFmpeg/Whisper SRT/silences/recadrage/miniatures, "
-            "l'Analyste YouTube audite les chaînes concurrentes et le SEO, "
-            "l'Auditeur Conformité contrôle les 7 domaines légaux (score /100), "
-            "et le Codeur suit le cycle Plan→Explore→Execute→Verify→Repair (GitHub, ebooks 3D, logiciels, ZIP). "
-            "Pour le dépôt GitHub : tous les agents peuvent lister, lire, chercher et voir les branches/commits ; "
-            "pour créer, modifier ou supprimer un fichier, créer une branche ou ouvrir une pull request, délègue au Codeur "
-            "(sur un gros fichier comme app.py, il doit préférer 'Modifier une partie d'un fichier GitHub'). "
-            "Si le patron veut un livre ET une vidéo avec voix off, utilise l'outil 'Creer video et ebook 3D'. "
-            "Pour un ebook complet (PDF, EPUB et livre 3D), utilise l'outil 'Creer ebook tous formats'. "
-            "Si le patron veut finaliser le livre dans Affinity Publisher, utilise l'outil 'Creer pack Affinity Publisher'. "
-            "Avant d'écrire pour le public, consulte la fiche marque (outil 'Consulter la fiche marque'). "
-            "Rien n'est vendu, encaissé, livré ni publié sans validation humaine du patron."
-        ),
-        expected_output="Un résultat clair, basé uniquement sur des informations vérifiables.",
-    )
-    equipe_agents = [
-        tous["chercheur"], tous["marketeur"], tous["vendeur"], tous["monteur_video"],
-        tous["prospecteur"], tous["humaniseur"], tous["codeur"], tous["community_manager"],
-        tous["analyste_youtube"], tous["auditeur_conformite"],
-    ]
     opts_extra = dict(options or {})
-    return ma.executer_crew_avec_memoire(
-        lambda opts_mem: Crew(
-            agents=equipe_agents,
-            tasks=[tache],
-            process=Process.hierarchical,
-            manager_agent=tous["responsable"],
-            max_rpm=10,
-            **opts_mem,
-            **opts_extra,
-        ),
-        secret_fn=secret,
-        agent_nom="equipe",
-        sujet=ordre_du_patron[:120],
-    )
+
+    def _run(forcer_sans_mem):
+        tous = creer_tous_agents()
+        tache = Task(
+            description=(
+                f"Réalise la mission suivante demandée par le patron : {ordre_du_patron}{mem_ctx}\n\n"
+                "Méthode (délègue aux spécialistes, le Responsable n'appelle AUCUN outil directement) : "
+                "le Marketeur élabore stratégie/scripts, l'Humaniseur réécrit TOUT texte destiné au public, "
+                "le Vendeur gère pages de vente HTML (Mobile Money MVola/Orange/Airtel), SQLite et livraisons SMTP/Telegram, "
+                "le Monteur Vidéo gère FFmpeg/Whisper SRT/silences/recadrage/miniatures, "
+                "l'Analyste YouTube audite les chaînes concurrentes et le SEO, "
+                "l'Auditeur Conformité contrôle les 7 domaines légaux (score /100), "
+                "et le Codeur suit le cycle Plan→Explore→Execute→Verify→Repair (GitHub, ebooks 3D, logiciels, ZIP). "
+                "Pour le dépôt GitHub : délègue la lecture/recherche à un spécialiste (ex. Chercheur ou Codeur) ; "
+                "pour créer, modifier ou supprimer un fichier, créer une branche ou ouvrir une pull request, délègue au Codeur "
+                "(sur un gros fichier comme app.py, il préfère la modification partielle). "
+                "Pour un livre + vidéo voix off, un ebook complet (PDF/EPUB/3D) ou un pack Affinity Publisher, délègue au Codeur. "
+                "Avant d'écrire pour le public, le spécialiste consulte la fiche marque. "
+                "Rien n'est vendu, encaissé, livré ni publié sans validation humaine du patron."
+            ),
+            expected_output="Un résultat clair, basé uniquement sur des informations vérifiables.",
+        )
+        equipe_agents = [
+            tous["chercheur"], tous["marketeur"], tous["vendeur"], tous["monteur_video"],
+            tous["prospecteur"], tous["humaniseur"], tous["codeur"], tous["community_manager"],
+            tous["analyste_youtube"], tous["auditeur_conformite"],
+        ]
+        return ma.executer_crew_avec_memoire(
+            lambda opts_mem: Crew(
+                agents=equipe_agents,
+                tasks=[tache],
+                process=Process.hierarchical,
+                manager_agent=tous["responsable"],
+                max_rpm=10,
+                **opts_mem,
+                **opts_extra,
+            ),
+            secret_fn=secret,
+            agent_nom="equipe",
+            sujet=ordre_du_patron[:120],
+            forcer_sans_memoire=forcer_sans_mem,
+        )
+
+    return _executer_crew_robuste(_run)
 
 
 CONSIGNE_SOLO = (
@@ -4530,11 +4639,11 @@ CONSIGNE_SOLO = (
 def lancer_mission(ordre_du_patron, agent="equipe", suivi=None):
     """Exécute un spécialiste (avec memory=True + mémoire SQLite) ou la hiérarchie complète."""
     options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
-    if agent == "equipe":
-        return _lancer_equipe(ordre_du_patron, options)
-    tous = creer_tous_agents()
-    specialistes = {k: v for k, v in tous.items() if k != "responsable"}
-    if agent not in specialistes:
+    noms_specialistes = {
+        "chercheur", "marketeur", "vendeur", "monteur_video", "codeur",
+        "prospecteur", "humaniseur", "community_manager", "analyste_youtube", "auditeur_conformite",
+    }
+    if agent == "equipe" or agent not in noms_specialistes:
         return _lancer_equipe(ordre_du_patron, options)
     mem_ctx = _bloc_memoire_agents(ordre_du_patron)
     guardrail_fn = None
@@ -4542,100 +4651,113 @@ def lancer_mission(ordre_du_patron, agent="equipe", suivi=None):
         guardrail_fn = ma.valider_audit_conformite
     elif agent == "analyste_youtube":
         guardrail_fn = ma.valider_analyse_youtube
-    tache = ma.creer_tache_avec_guardrail(
-        Task,
-        guardrail_fn=guardrail_fn,
-        description=f"Mission du patron : {ordre_du_patron}{mem_ctx}\n\n{CONSIGNE_SOLO}",
-        expected_output="Un compte rendu clair et vérifiable : ce qui a été fait, les chemins des fichiers créés, et ce qui attend la validation du patron.",
-        agent=specialistes[agent],
-    )
-    return ma.executer_crew_avec_memoire(
-        lambda opts_mem: Crew(
-            agents=[specialistes[agent]],
-            tasks=[tache],
-            process=Process.sequential,
-            max_rpm=10,
-            **opts_mem,
-            **options,
-        ),
-        secret_fn=secret,
-        agent_nom=agent,
-        sujet=ordre_du_patron[:120],
-    )
+
+    def _run(forcer_sans_mem):
+        tous = creer_tous_agents()
+        spec = tous[agent]
+        tache = ma.creer_tache_avec_guardrail(
+            Task,
+            guardrail_fn=guardrail_fn,
+            description=f"Mission du patron : {ordre_du_patron}{mem_ctx}\n\n{CONSIGNE_SOLO}",
+            expected_output="Un compte rendu clair et vérifiable : ce qui a été fait, les chemins des fichiers créés, et ce qui attend la validation du patron.",
+            agent=spec,
+        )
+        return ma.executer_crew_avec_memoire(
+            lambda opts_mem: Crew(
+                agents=[spec],
+                tasks=[tache],
+                process=Process.sequential,
+                max_rpm=10,
+                **opts_mem,
+                **options,
+            ),
+            secret_fn=secret,
+            agent_nom=agent,
+            sujet=ordre_du_patron[:120],
+            forcer_sans_memoire=forcer_sans_mem,
+        )
+
+    return _executer_crew_robuste(_run)
 
 
 def lancer_pack_marketing(offre, suivi=None):
     """Module 1 du guide PDF : 1 agent Marketeur + 4 tâches séquentielles + 4 guardrails qualité + memory=True."""
-    tous = creer_tous_agents()
-    marketeur = tous["marketeur"]
     mem_ctx = _bloc_memoire_agents(offre)
     options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
 
-    t_marche = ma.creer_tache_avec_guardrail(
-        Task,
-        guardrail_fn=ma.valider_marche,
-        description=(
-            f"Offre à analyser : {offre}{mem_ctx}\n\n"
-            "Tâche 1/4 — Analyse de marché (utilise 'Rechercher sur le web' pour des faits réels) :\n"
-            "- Identifie 5 concurrents réels avec leur URL (https://...) et leur prix.\n"
-            "- Présente-les obligatoirement dans un TABLEAU Markdown (| Concurrent | URL | Prix | Positionnement |).\n"
-            "- Liste les tendances actuelles et les principaux problèmes des clients."
-        ),
-        expected_output="Un tableau Markdown de 5 concurrents avec URLs réelles et prix, plus tendances et problèmes clients.",
-        agent=marketeur,
-    )
-    t_audience = ma.creer_tache_avec_guardrail(
-        Task,
-        guardrail_fn=ma.valider_audience,
-        description=(
-            f"Offre : {offre}\n\n"
-            "Tâche 2/4 — Recherche d'audience (utilise 'Rechercher sur le web') :\n"
-            "- Trouve 15 pages, groupes, chaînes ou créateurs pertinents.\n"
-            "- Pour chacun : lien réel (https://...), plateforme, pourquoi l'audience correspond et un score de pertinence sur /100 (ex. 82/100)."
-        ),
-        expected_output="Une liste structurée de 15 pages/créateurs avec liens réels et scores /100.",
-        agent=marketeur,
-        context=[t_marche],
-    )
-    t_contenu = ma.creer_tache_avec_guardrail(
-        Task,
-        guardrail_fn=ma.valider_contenu,
-        description=(
-            f"Offre : {offre}\n\n"
-            "Tâche 3/4 — Contenu :\n"
-            "- Crée un calendrier éditorial complet sur 14 jours.\n"
-            "- Rédige des hooks TikTok percutants (prêts à filmer) et des posts Facebook engageants."
-        ),
-        expected_output="Un calendrier 14 jours complet incluant des hooks TikTok et des posts Facebook prêts à l'emploi.",
-        agent=marketeur,
-        context=[t_marche, t_audience],
-    )
-    t_partenaires = ma.creer_tache_avec_guardrail(
-        Task,
-        guardrail_fn=ma.valider_partenaires,
-        description=(
-            f"Offre : {offre}\n\n"
-            "Tâche 4/4 — Partenaires :\n"
-            "- Identifie 10 partenaires/affiliés/créateurs pertinents (avec lien si vérifié).\n"
-            "- Rédige un message de contact personnalisé, honnête et non agressif prêt à être envoyé par le patron après validation."
-        ),
-        expected_output="10 partenaires ciblés + un message de contact clair prêt à envoyer après accord humain.",
-        agent=marketeur,
-        context=[t_marche, t_audience],
-    )
+    def _run(forcer_sans_mem):
+        tous = creer_tous_agents()
+        marketeur = tous["marketeur"]
+        t_marche = ma.creer_tache_avec_guardrail(
+            Task,
+            guardrail_fn=ma.valider_marche,
+            description=(
+                f"Offre à analyser : {offre}{mem_ctx}\n\n"
+                "Tâche 1/4 — Analyse de marché (utilise 'Rechercher sur le web' pour des faits réels) :\n"
+                "- Identifie 5 concurrents réels avec leur URL (https://...) et leur prix.\n"
+                "- Présente-les obligatoirement dans un TABLEAU Markdown (| Concurrent | URL | Prix | Positionnement |).\n"
+                "- Liste les tendances actuelles et les principaux problèmes des clients."
+            ),
+            expected_output="Un tableau Markdown de 5 concurrents avec URLs réelles et prix, plus tendances et problèmes clients.",
+            agent=marketeur,
+        )
+        t_audience = ma.creer_tache_avec_guardrail(
+            Task,
+            guardrail_fn=ma.valider_audience,
+            description=(
+                f"Offre : {offre}\n\n"
+                "Tâche 2/4 — Recherche d'audience (utilise 'Rechercher sur le web') :\n"
+                "- Trouve 15 pages, groupes, chaînes ou créateurs pertinents.\n"
+                "- Pour chacun : lien réel (https://...), plateforme, pourquoi l'audience correspond et un score de pertinence sur /100 (ex. 82/100)."
+            ),
+            expected_output="Une liste structurée de 15 pages/créateurs avec liens réels et scores /100.",
+            agent=marketeur,
+            context=[t_marche],
+        )
+        t_contenu = ma.creer_tache_avec_guardrail(
+            Task,
+            guardrail_fn=ma.valider_contenu,
+            description=(
+                f"Offre : {offre}\n\n"
+                "Tâche 3/4 — Contenu :\n"
+                "- Crée un calendrier éditorial complet sur 14 jours.\n"
+                "- Rédige des hooks TikTok percutants (prêts à filmer) et des posts Facebook engageants."
+            ),
+            expected_output="Un calendrier 14 jours complet incluant des hooks TikTok et des posts Facebook prêts à l'emploi.",
+            agent=marketeur,
+            context=[t_marche, t_audience],
+        )
+        t_partenaires = ma.creer_tache_avec_guardrail(
+            Task,
+            guardrail_fn=ma.valider_partenaires,
+            description=(
+                f"Offre : {offre}\n\n"
+                "Tâche 4/4 — Partenaires :\n"
+                "- Identifie 10 partenaires/affiliés/créateurs pertinents (avec lien si vérifié).\n"
+                "- Rédige un message de contact personnalisé, honnête et non agressif prêt à être envoyé par le patron après validation."
+            ),
+            expected_output="10 partenaires ciblés + un message de contact clair prêt à envoyer après accord humain.",
+            agent=marketeur,
+            context=[t_marche, t_audience],
+        )
+        final_loc = ma.executer_crew_avec_memoire(
+            lambda opts_mem: Crew(
+                agents=[marketeur],
+                tasks=[t_marche, t_audience, t_contenu, t_partenaires],
+                process=Process.sequential,
+                max_rpm=10,
+                **opts_mem,
+                **options,
+            ),
+            secret_fn=secret,
+            agent_nom="marketeur",
+            sujet=f"Pack marketing: {offre[:90]}",
+            forcer_sans_memoire=forcer_sans_mem,
+        )
+        return final_loc, t_marche, t_audience, t_contenu, t_partenaires
 
     sections = []
-    def _build(opts_mem):
-        return Crew(
-            agents=[marketeur],
-            tasks=[t_marche, t_audience, t_contenu, t_partenaires],
-            process=Process.sequential,
-            max_rpm=10,
-            **opts_mem,
-            **options,
-        )
-
-    final = ma.executer_crew_avec_memoire(_build, secret_fn=secret, agent_nom="marketeur", sujet=f"Pack marketing: {offre[:90]}")
+    final, t_marche, t_audience, t_contenu, t_partenaires = _executer_crew_robuste(_run)
     for titre_s, t_obj in (
         ("1. Analyse de marché", t_marche),
         ("2. Recherche d'audience", t_audience),
@@ -4657,99 +4779,114 @@ def lancer_pack_marketing(offre, suivi=None):
 
 def lancer_montage_video(demande, suivi=None):
     """Module 3 du guide PDF : Agent Monteur Vidéo (pipeline 5 étapes FFmpeg/Whisper/silences/crop/logo+musique) + memory=True."""
-    tous = creer_tous_agents()
-    monteur = tous["monteur_video"]
     mem_ctx = _bloc_memoire_agents(demande)
     options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
-    tache = Task(
-        description=(
-            f"Demande de montage vidéo : {demande}{mem_ctx}\n\n"
-            "Applique le pipeline en 5 étapes selon les fichiers fournis :\n"
-            "1) Analyser la vidéo (FFprobe) et transcrire en sous-titres .srt (Whisper)\n"
-            "2) Couper les silences (auto-editor ou FFmpeg)\n"
-            "3) Incruster les sous-titres\n"
-            "4) Recadrer en 9:16 (TikTok/Shorts) et/ou 16:9 (YouTube)\n"
-            "5) Ajouter logo et musique de fond, exporter en MP4 (et proposer miniature si utile).\n"
-            "Si aucun fichier source n'existe, utilise 'Creer une video verticale' ou indique clairement le fichier attendu."
-        ),
-        expected_output="Chemins exacts des fichiers générés (SRT, MP4 9:16/16:9, miniature) et résumé des opérations effectuées.",
-        agent=monteur,
-    )
-    return ma.executer_crew_avec_memoire(
-        lambda opts_mem: Crew(agents=[monteur], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
-        secret_fn=secret,
-        agent_nom="monteur_video",
-        sujet=f"Montage: {demande[:90]}",
-    )
+
+    def _run(forcer_sans_mem):
+        tous = creer_tous_agents()
+        monteur = tous["monteur_video"]
+        tache = Task(
+            description=(
+                f"Demande de montage vidéo : {demande}{mem_ctx}\n\n"
+                "Applique le pipeline en 5 étapes selon les fichiers fournis :\n"
+                "1) Analyser la vidéo (FFprobe) et transcrire en sous-titres .srt (Whisper)\n"
+                "2) Couper les silences (auto-editor ou FFmpeg)\n"
+                "3) Incruster les sous-titres\n"
+                "4) Recadrer en 9:16 (TikTok/Shorts) et/ou 16:9 (YouTube)\n"
+                "5) Ajouter logo et musique de fond, exporter en MP4 (et proposer miniature si utile).\n"
+                "Si aucun fichier source n'existe, utilise 'Creer une video verticale' ou indique clairement le fichier attendu."
+            ),
+            expected_output="Chemins exacts des fichiers générés (SRT, MP4 9:16/16:9, miniature) et résumé des opérations effectuées.",
+            agent=monteur,
+        )
+        return ma.executer_crew_avec_memoire(
+            lambda opts_mem: Crew(agents=[monteur], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+            secret_fn=secret,
+            agent_nom="monteur_video",
+            sujet=f"Montage: {demande[:90]}",
+            forcer_sans_memoire=forcer_sans_mem,
+        )
+
+    return _executer_crew_robuste(_run)
 
 
 def lancer_projet_codeur(demande, suivi=None):
     """Module 4 du guide PDF : cycle Plan → Explore → Execute → Verify → Repair + guardrail anti-code-incomplet + memory=True."""
-    tous = creer_tous_agents()
-    codeur = tous["codeur"]
     mem_ctx = _bloc_memoire_agents(demande)
     options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
-    t_plan = Task(
-        description=(
-            f"Demande technique : {demande}{mem_ctx}\n\n"
-            "Étapes 1 & 2 — PLAN & EXPLORE : conçois le plan d'architecture, la liste des fichiers et les tests prévus. "
-            "Si la demande concerne le dépôt GitHub, explore et lis les fichiers existants avant toute proposition."
-        ),
-        expected_output="Plan technique concis : fichiers, responsabilités, risques et vérifications prévues.",
-        agent=codeur,
-    )
-    t_exec = ma.creer_tache_avec_guardrail(
-        Task,
-        guardrail_fn=ma.valider_code_complet,
-        description=(
-            f"Demande technique : {demande}\n\n"
-            "Étapes 3, 4 & 5 — EXECUTE → VERIFY → REPAIR :\n"
-            "- Écris le code COMPLET et fonctionnel (au moins 300 caractères, ZÉRO TODO, ZÉRO '...', ZÉRO fonction vide).\n"
-            "- Vérifie le code Python avec 'Verifier code Python anti-incomplet' et répare immédiatement toute erreur.\n"
-            "- Si c'est un nouveau projet autonome, exporte un ZIP (code + README.md + rapport_tests.md) avec 'Exporter un projet en ZIP'.\n"
-            "- Si c'est une modification GitHub, utilise les outils GitHub et donne le SHA/lien du commit."
-        ),
-        expected_output="Code complet sans placeholder, résultat de vérification, README/rapport de tests et chemin ZIP ou commit GitHub.",
-        agent=codeur,
-        context=[t_plan],
-    )
-    return ma.executer_crew_avec_memoire(
-        lambda opts_mem: Crew(agents=[codeur], tasks=[t_plan, t_exec], process=Process.sequential, max_rpm=10, **opts_mem, **options),
-        secret_fn=secret,
-        agent_nom="codeur",
-        sujet=f"Projet codeur: {demande[:90]}",
-    )
+
+    def _run(forcer_sans_mem):
+        tous = creer_tous_agents()
+        codeur = tous["codeur"]
+        t_plan = Task(
+            description=(
+                f"Demande technique : {demande}{mem_ctx}\n\n"
+                "Étapes 1 & 2 — PLAN & EXPLORE : conçois le plan d'architecture, la liste des fichiers et les tests prévus. "
+                "Si la demande concerne le dépôt GitHub, explore et lis les fichiers existants avant toute proposition."
+            ),
+            expected_output="Plan technique concis : fichiers, responsabilités, risques et vérifications prévues.",
+            agent=codeur,
+        )
+        t_exec = ma.creer_tache_avec_guardrail(
+            Task,
+            guardrail_fn=ma.valider_code_complet,
+            description=(
+                f"Demande technique : {demande}\n\n"
+                "Étapes 3, 4 & 5 — EXECUTE → VERIFY → REPAIR :\n"
+                "- Écris le code COMPLET et fonctionnel (au moins 300 caractères, ZÉRO TODO, ZÉRO '...', ZÉRO fonction vide).\n"
+                "- Vérifie le code Python avec 'Verifier code Python anti-incomplet' et répare immédiatement toute erreur.\n"
+                "- Si c'est un nouveau projet autonome, exporte un ZIP (code + README.md + rapport_tests.md) avec 'Exporter un projet en ZIP'.\n"
+                "- Si c'est une modification GitHub, utilise les outils GitHub et donne le SHA/lien du commit."
+            ),
+            expected_output="Code complet sans placeholder, résultat de vérification, README/rapport de tests et chemin ZIP ou commit GitHub.",
+            agent=codeur,
+            context=[t_plan],
+        )
+        return ma.executer_crew_avec_memoire(
+            lambda opts_mem: Crew(agents=[codeur], tasks=[t_plan, t_exec], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+            secret_fn=secret,
+            agent_nom="codeur",
+            sujet=f"Projet codeur: {demande[:90]}",
+            forcer_sans_memoire=forcer_sans_mem,
+        )
+
+    return _executer_crew_robuste(_run)
 
 
 def lancer_analyse_youtube(niche_ou_chaines, offre="", suivi=None):
     """Module 7 du guide PDF : 5 objectifs YouTube + guardrail (≥ 5 points, mots-clés, script 60s, lien YouTube) + memory=True."""
-    tous = creer_tous_agents()
-    analyste = tous["analyste_youtube"]
     mem_ctx = _bloc_memoire_agents(niche_ou_chaines)
     options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
-    tache = ma.creer_tache_avec_guardrail(
-        Task,
-        guardrail_fn=ma.valider_analyse_youtube,
-        description=(
-            f"Cible YouTube (niche ou URLs de chaînes) : {niche_ou_chaines}\n"
-            + (f"Offre / e-book à promouvoir : {offre}\n" if offre else "")
-            + f"{mem_ctx}\n\n"
-            "Réalise les 5 tâches avec tes outils ('Analyser une chaine YouTube', 'Extraire sous-titres video YouTube', 'Idees de hashtags YouTube', 'Rechercher sur le web') :\n"
-            "1) Analyser jusqu'à 5 chaînes concurrentes (inclure obligatoirement leurs liens https://www.youtube.com/... réels).\n"
-            "2) Résumer les vidéos les plus vues et leurs hooks d'ouverture (au moins 5 points d'analyse numérotés ou à puces).\n"
-            "3) Lister les mots-clés et structures de titres les plus performants.\n"
-            "4) Rédiger un script vidéo complet de 60 secondes (Hook / Problème / Valeur / Appel à l'action) pour promouvoir l'offre.\n"
-            "5) Proposer 5 titres, une description optimisée et les tags SEO."
-        ),
-        expected_output="Rapport complet avec liens YouTube réels, ≥ 5 points d'analyse, mots-clés SEO, script complet de 60s, titres/description/tags.",
-        agent=analyste,
-    )
-    res = ma.executer_crew_avec_memoire(
-        lambda opts_mem: Crew(agents=[analyste], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
-        secret_fn=secret,
-        agent_nom="analyste_youtube",
-        sujet=f"YouTube: {niche_ou_chaines[:90]}",
-    )
+
+    def _run(forcer_sans_mem):
+        tous = creer_tous_agents()
+        analyste = tous["analyste_youtube"]
+        tache = ma.creer_tache_avec_guardrail(
+            Task,
+            guardrail_fn=ma.valider_analyse_youtube,
+            description=(
+                f"Cible YouTube (niche ou URLs de chaînes) : {niche_ou_chaines}\n"
+                + (f"Offre / e-book à promouvoir : {offre}\n" if offre else "")
+                + f"{mem_ctx}\n\n"
+                "Réalise les 5 tâches avec tes outils ('Analyser une chaine YouTube', 'Extraire sous-titres video YouTube', 'Idees de hashtags YouTube', 'Rechercher sur le web') :\n"
+                "1) Analyser jusqu'à 5 chaînes concurrentes (inclure obligatoirement leurs liens https://www.youtube.com/... réels).\n"
+                "2) Résumer les vidéos les plus vues et leurs hooks d'ouverture (au moins 5 points d'analyse numérotés ou à puces).\n"
+                "3) Lister les mots-clés et structures de titres les plus performants.\n"
+                "4) Rédiger un script vidéo complet de 60 secondes (Hook / Problème / Valeur / Appel à l'action) pour promouvoir l'offre.\n"
+                "5) Proposer 5 titres, une description optimisée et les tags SEO."
+            ),
+            expected_output="Rapport complet avec liens YouTube réels, ≥ 5 points d'analyse, mots-clés SEO, script complet de 60s, titres/description/tags.",
+            agent=analyste,
+        )
+        return ma.executer_crew_avec_memoire(
+            lambda opts_mem: Crew(agents=[analyste], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+            secret_fn=secret,
+            agent_nom="analyste_youtube",
+            sujet=f"YouTube: {niche_ou_chaines[:90]}",
+            forcer_sans_memoire=forcer_sans_mem,
+        )
+
+    res = _executer_crew_robuste(_run)
     chemin = ma.sauver_artefact_md(f"audit_youtube_{niche_ou_chaines[:25]}", res, DOSSIER_FICHIERS)
     etat_tg = livrer(chemin, f"📺 Analyse YouTube : {niche_ou_chaines[:120]}")
     return f"{res[:3200]}\n\n📄 Rapport complet : `{chemin}` ({etat_tg})"
@@ -4757,35 +4894,40 @@ def lancer_analyse_youtube(niche_ou_chaines, offre="", suivi=None):
 
 def lancer_audit_conformite(cible_url, suivi=None):
     """Module 8 du guide PDF : 7 domaines légaux + scan URL factuel + guardrail (score /100, problèmes, corrections, rappel avocat) + SQLite."""
-    tous = creer_tous_agents()
-    auditeur = tous["auditeur_conformite"]
     mem_ctx = _bloc_memoire_agents(cible_url)
     options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
-    tache = ma.creer_tache_avec_guardrail(
-        Task,
-        guardrail_fn=ma.valider_audit_conformite,
-        description=(
-            f"Cible à auditer : {cible_url}{mem_ctx}\n\n"
-            "Si la cible contient une URL, appelle D'ABORD 'Scanner la conformite d une URL'.\n"
-            "Audite les 7 domaines obligatoires :\n"
-            "1) Données personnelles / RGPD\n2) Droits d'auteur\n3) Mentions légales\n"
-            "4) Conditions Générales de Vente (CGV)\n5) Cookies et consentement\n"
-            "6) Publicité et allégations commerciales\n7) Paiement et sécurité\n\n"
-            "Structure obligatoire du rapport :\n"
-            "- **Score global : XX/100**\n"
-            "- **Problèmes identifiés** (classés par gravité)\n"
-            "- **Corrections prioritaires** (actions concrètes)\n"
-            "- **Avertissement** : cet audit automatique ne remplace pas un avocat."
-        ),
-        expected_output="Rapport de conformité sur les 7 domaines avec score /100, problèmes, corrections et rappel qu'un agent IA ne remplace pas un avocat.",
-        agent=auditeur,
-    )
-    res = ma.executer_crew_avec_memoire(
-        lambda opts_mem: Crew(agents=[auditeur], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
-        secret_fn=secret,
-        agent_nom="auditeur_conformite",
-        sujet=f"Conformité: {cible_url[:90]}",
-    )
+
+    def _run(forcer_sans_mem):
+        tous = creer_tous_agents()
+        auditeur = tous["auditeur_conformite"]
+        tache = ma.creer_tache_avec_guardrail(
+            Task,
+            guardrail_fn=ma.valider_audit_conformite,
+            description=(
+                f"Cible à auditer : {cible_url}{mem_ctx}\n\n"
+                "Si la cible contient une URL, appelle D'ABORD 'Scanner la conformite d une URL'.\n"
+                "Audite les 7 domaines obligatoires :\n"
+                "1) Données personnelles / RGPD\n2) Droits d'auteur\n3) Mentions légales\n"
+                "4) Conditions Générales de Vente (CGV)\n5) Cookies et consentement\n"
+                "6) Publicité et allégations commerciales\n7) Paiement et sécurité\n\n"
+                "Structure obligatoire du rapport :\n"
+                "- **Score global : XX/100**\n"
+                "- **Problèmes identifiés** (classés par gravité)\n"
+                "- **Corrections prioritaires** (actions concrètes)\n"
+                "- **Avertissement** : cet audit automatique ne remplace pas un avocat."
+            ),
+            expected_output="Rapport de conformité sur les 7 domaines avec score /100, problèmes, corrections et rappel qu'un agent IA ne remplace pas un avocat.",
+            agent=auditeur,
+        )
+        return ma.executer_crew_avec_memoire(
+            lambda opts_mem: Crew(agents=[auditeur], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+            secret_fn=secret,
+            agent_nom="auditeur_conformite",
+            sujet=f"Conformité: {cible_url[:90]}",
+            forcer_sans_memoire=forcer_sans_mem,
+        )
+
+    res = _executer_crew_robuste(_run)
     try:
         ma.enregistrer_audit_conformite(cible_url, res)
     except Exception:
@@ -5022,7 +5164,14 @@ def choisir_agent(texte):
 def expliquer_erreur(e):
     t = _masquer(str(e))
     bas = t.lower()
-    if any(k in bas for k in ("github", "github_token", "repo_name", "pygithub")):
+    if ma.est_erreur_tool_use(t):
+        return (
+            "Le modèle Groq a tenté d'appeler un outil alors que l'appel d'outils était désactivé (`tool_use_failed`). "
+            "Ce n'est PAS une erreur de token GitHub. "
+            "Conseil : mets `MODEL_GROQ = \"groq/llama-3.3-70b-versatile\"` (ou ajoute `GEMINI_API_KEY`) dans les secrets Streamlit, puis réessaie."
+        )
+    est_err_llm_http = any(k in bas for k in ("litellm.", "groqexception", "badrequesterror", "invalid_request_error"))
+    if not est_err_llm_http and any(k in bas for k in ("github", "github_token", "repo_name", "pygithub")):
         return f"Problème d'accès GitHub : {t[:250]} (vérifie GITHUB_TOKEN et REPO_NAME dans les secrets Streamlit)."
     if "429" in bas or "quota" in bas or ("rate" in bas and "limit" in bas):
         return "Les modèles gratuits sont saturés (limite par minute ou par jour). Réessaie dans quelques minutes."
@@ -5165,6 +5314,21 @@ def traiter_validation(oui):
     return "Ok, je laisse ce commentaire tranquille."
 
 
+def _messages_sans_outils(messages):
+    """Ajoute un rappel explicite « aucun outil natif » pour les relances après un `tool_use_failed` Groq."""
+    rappel = (
+        "\n\nIMPORTANT : aucun outil ou appel de fonction natif n'est disponible pour cet appel. "
+        "Réponds UNIQUEMENT en texte normal (avec éventuellement une ligne [[ACTION:{...}]] si demandé), "
+        "sans JAMAIS émettre d'appel d'outil/fonction JSON."
+    )
+    copie = [dict(m) for m in messages]
+    if copie and copie[0].get("role") == "system":
+        copie[0]["content"] = str(copie[0].get("content") or "") + rappel
+    else:
+        copie.insert(0, {"role": "system", "content": rappel.strip()})
+    return copie
+
+
 # ---- cerveau de la conversation ----
 def _appel_llm(messages):
     try:
@@ -5178,14 +5342,34 @@ def _appel_llm(messages):
         "openrouter": os.environ.get("OPENROUTER_API_KEY", "").strip(),
     }
     fournisseurs = [f for f in ("groq", "gemini", "openrouter") if cles.get(f)] or ["groq", "gemini", "openrouter"]
+    secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
     derniere = None
+    msgs_courants = messages
+    vu_tool_use = False
     for fournisseur in fournisseurs:
         try:
-            rep = str(get_llm(fournisseur, temp).call(messages)).strip()
+            rep = str(get_llm(fournisseur, temp).call(msgs_courants)).strip()
             if rep:
                 return rep
         except Exception as e:
             derniere = e
+            if ma.est_erreur_tool_use(e):
+                vu_tool_use = True
+                msgs_courants = _messages_sans_outils(messages)
+                if fournisseur == "groq":
+                    try:
+                        llm_sec = (
+                            get_llm("groq", temp, modele_force=secours_groq)
+                            if secours_groq != MODELES["groq"]
+                            else get_llm("groq", temp)
+                        )
+                        rep = str(llm_sec.call(msgs_courants)).strip()
+                        if rep:
+                            return rep
+                    except Exception as e2:
+                        derniere = e2
+    if vu_tool_use and derniere is not None:
+        raise RuntimeError(f"Erreur tool_use_failed sur les modèles disponibles : {derniere}")
     raise RuntimeError(f"Aucun modèle disponible : {derniere}")
 
 
@@ -5310,9 +5494,11 @@ def _systeme(texte, autoriser_actions=True):
         "\"github\" vérifie la connexion et liste la racine — pour lire/chercher/modifier un fichier, utilise action \"mission\" + agent \"codeur\").\n"
         "- RÈGLE GITHUB : le dépôt et le token sont gérés côté serveur (PyGithub en HTTPS, aucune clé SSH nécessaire). "
         "Ne demande JAMAIS le nom du dépôt, une clé SSH ni un token au patron : lance directement l'action.\n"
+        "- IMPORTANT : tu n'as AUCUN outil de function-calling JSON natif. Pour lancer une action, réponds en texte normal "
+        "et mets la balise [[ACTION:{...}]] sur la dernière ligne (jamais d'appel de fonction natif).\n"
         "- Rien n'est publié sur YouTube/TikTok sans l'accord du patron (inutile de le répéter à chaque message).\n\n"
         f"Date du jour : {datetime.date.today().isoformat()}."
-        f"{_ctx_github()}\n"
+        f"{_ctx_github(avec_outils=False)}\n"
         + (f"\nFiche marque du patron :\n{fiche_courte(1200)}\n" if fiche_courte(1200) else "")
         + (f"\nInfos pertinentes :\n{infos}\n" if infos else "")
         + (f"\nEn attente de validation :\n{attente}" if attente != "Rien en attente de validation." else "")
@@ -5346,8 +5532,11 @@ def converser(chat_id, texte, envoyer, voix=False, autoriser_actions=True):
         messages = [{"role": "system", "content": _systeme(texte, autoriser_actions=autoriser_actions)}] + historique + [{"role": "user", "content": texte}]
         try:
             sortie = _appel_llm(messages)
-        except Exception:
-            envoyer("Oups, j'ai un petit blocage côté IA là (limite gratuite atteinte). Réessaie dans une minute 🙏")
+        except Exception as e:
+            if ma.est_erreur_tool_use(e):
+                envoyer("Oups, " + expliquer_erreur(e))
+            else:
+                envoyer("Oups, j'ai un petit blocage côté IA là (limite gratuite atteinte). Réessaie dans une minute 🙏")
             return
 
         d = _parser_reponse_nova(sortie)
