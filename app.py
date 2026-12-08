@@ -502,6 +502,26 @@ def send_telegram_video(chemin, legende=""):
         return False, _masquer(e)
 
 
+def send_telegram_photo(chemin, legende=""):
+    """Affiche l'image dans Telegram, avec secours document si le format est refusé."""
+    if not TELEGRAM_TOKEN or not chat_proprietaire():
+        return False, "Telegram non configuré."
+    if not os.path.isfile(chemin) or os.path.getsize(chemin) > 9_000_000:
+        return False, "Photo absente ou supérieure à 9 Mo."
+    try:
+        with open(chemin, "rb") as f:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
+                data={"chat_id": chat_proprietaire(), "caption": legende[:1000]},
+                files={"photo": f}, timeout=120,
+            )
+        if r.ok:
+            return True, "Photo affichée dans Telegram."
+    except Exception:
+        pass
+    return send_telegram_document(chemin, legende)
+
+
 _APERCUS_TELEGRAM = {}
 _APERCUS_TELEGRAM_LOCK = threading.Lock()
 
@@ -559,13 +579,18 @@ def fabriquer_video(texte, nom="video", duree_scene=3, voix=False):
         raise ValueError("Texte vide.")
 
     couleurs = [(20, 20, 40), (40, 20, 60), (10, 60, 70), (70, 30, 30)]
-    largeur, hauteur = 1080, 1920
-    police = _police(80)
+    largeur, hauteur = 720, 1280
+    police = _police(52)
     clips, audios, t = [], [], 0.0
 
     for i, scene in enumerate(scenes):
-        img = Image.new("RGB", (largeur, hauteur), couleurs[i % len(couleurs)])
+        from illustrations_video import separer_scene, illustrer_scene, facteur_zoom
+        scene, source = separer_scene(scene)
+        # Une source explicite est chargée une seule fois ; pas de génération réseau implicite.
+        octets_image = _charger_image(source) if source else None
+        img = illustrer_scene(scene, largeur, hauteur, octets_image)
         dessin = ImageDraw.Draw(img)
+        dessin.rectangle((0, int(hauteur * .55), largeur, hauteur), fill=(15, 23, 42))
         bloc = "\n".join(textwrap.wrap(scene, width=18))
         x0, y0, x1, y1 = dessin.multiline_textbbox(
             (0, 0), bloc, font=police, align="center", spacing=20
@@ -586,7 +611,15 @@ def fabriquer_video(texte, nom="video", duree_scene=3, voix=False):
                 print(f"Voix indisponible, vidéo sans voix : {e}")
                 voix = False
         t += duree
+        # Envoyer au plus trois images d'aperçu, indépendamment du rendu MP4.
+        if i < 3:
+            image_chemin = os.path.join(DOSSIER_IMAGES, f"scene_{uuid.uuid4().hex[:8]}.jpg")
+            img.save(image_chemin, quality=88)
+            send_telegram_photo(image_chemin, f"🖼️ Scène {i + 1} — aperçu non publié. "
+                                + ("Image fournie/générée selon ta source." if source else "Illustration graphique locale, sans API IA."))
         clip = ImageClip(np.array(img)).with_duration(duree)
+        clip = clip.resized(lambda instant, d=duree, idx=i: facteur_zoom(instant, d, idx))
+        clip = clip.cropped(x_center=largeur / 2, y_center=hauteur / 2, width=largeur, height=hauteur)
         try:
             clip = clip.with_effects([vfx.FadeIn(0.4), vfx.FadeOut(0.4)])
         except Exception:
@@ -2854,7 +2887,7 @@ def demander_outil_manquant(outil: str) -> str:
 
 @tool("Creer une video verticale")
 def creer_video(texte: str, nom: str = "video", voix_off: bool = False) -> str:
-    """Crée une vidéo verticale 9:16 (reel/short/TikTok). 'texte' = une phrase par ligne, une ligne par scène (12 max). Si voix_off est vrai, une voix lit chaque phrase. Retourne le chemin du fichier mp4."""
+    """Crée et envoie une vidéo illustrée animée 9:16 : une phrase par ligne, 12 scènes max, zooms/déplacements et fondus. Par défaut : illustrations graphiques locales sans API. Pour une image choisie, écrire une ligne 'Texte | fichier:photo.jpg' ou 'Texte | ia:description' (générateur externe, disponibilité non garantie) ou URL HTTPS. Envoie jusqu'à 3 images d'aperçu et le MP4, sans publication. Animation d'images, pas de personnages IA. voix_off active la narration."""
     try:
         chemin = fabriquer_video(texte, nom, voix=voix_off)
         return f"Vidéo : {chemin}\n{_livrer_apercu_video(chemin)}"
@@ -4390,18 +4423,35 @@ def telecharger_video_outil(url: str, audio_seul: bool = False) -> str:
         return f"Erreur téléchargement yt-dlp : {_masquer(e)}"
 
 
+@tool("Creer et envoyer une image Telegram")
+def creer_image_telegram_outil(description: str, source: str = "") -> str:
+    """Crée une illustration locale et l'affiche dans Telegram. source optionnelle : 'ia:description' pour génération externe explicite, 'fichier:nom.jpg' ou URL HTTPS pour image fournie. Sans source : illustration graphique locale, pas photoréaliste. Aucune publication."""
+    try:
+        from illustrations_video import illustrer_scene
+        octets = _charger_image(source) if source else None
+        image = illustrer_scene(description, image_octets=octets)
+        chemin = os.path.join(DOSSIER_IMAGES, f"illustration_{uuid.uuid4().hex[:8]}.jpg")
+        image.save(chemin, quality=90)
+        ok, _ = send_telegram_photo(chemin, description[:700] + " — non publiée")
+        return f"Image : {chemin} — " + ("envoyée dans Telegram" if ok else "envoi Telegram échoué")
+    except Exception as e:
+        return f"Création d'image impossible : {_masquer(e)}"
+
+
 @tool("Creer une miniature YouTube")
 def creer_miniature_outil(titre: str, sous_titre: str = "", couleur: str = "#1e293b") -> str:
     """Crée une miniature YouTube HD 1280x720 (PNG) avec Pillow et l'envoie sur Telegram."""
     try:
         sortie = ma.creer_miniature_video(titre, sous_titre, couleur, DOSSIER_VIDEOS)
-        etat = livrer(sortie, f"🖼️ Miniature : {titre}")
+        ok, _ = send_telegram_photo(sortie, f"🖼️ Miniature : {titre} — non publiée")
+        etat = "photo envoyée sur Telegram" if ok else "envoi Telegram échoué"
         return f"Miniature créée : {sortie} ({etat})"
     except Exception as e:
         return f"Erreur miniature : {_masquer(e)}"
 
 
 OUTILS_MONTEUR = [
+    creer_image_telegram_outil,
     analyser_video_outil,
     sous_titrer_video_outil,
     couper_silences_outil,
@@ -7206,8 +7256,10 @@ async def travaux_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             legende = selection['nom'][:900]
             if selection['extension'] == ".mp4":
                 await msg.reply_video(video=fichier, caption=legende, read_timeout=120, write_timeout=120)
+            elif selection['extension'] in ('.jpg', '.jpeg', '.png') and selection['taille'] <= 9_000_000:
+                await msg.reply_photo(photo=fichier, caption=legende, read_timeout=120, write_timeout=120)
             else:
-                # En document pour conserver la qualité des images et accepter les autres formats.
+                # Les autres formats sont conservés comme documents.
                 await msg.reply_document(document=fichier, filename=selection['nom'], caption=legende,
                                          read_timeout=120, write_timeout=120)
     except Exception:
