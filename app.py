@@ -152,6 +152,7 @@ GITHUB_REPO = _chercher_secret_multi(_GITHUB_REPO_KEYS, ("github", "git"), _GITH
 GITHUB_BRANCH = _chercher_secret_multi(_GITHUB_BRANCH_KEYS, ("github", "git"), _GITHUB_BRANCH_SUBKEYS)
 
 MODEL_GROQ_SECOURS_DEFAUT = "groq/llama-3.3-70b-versatile"
+MODEL_GROQ_ECO_DEFAUT = "groq/llama-3.1-8b-instant"
 
 MODELES = {
     "groq": secret("MODEL_GROQ", "groq/llama-3.3-70b-versatile"),
@@ -216,17 +217,33 @@ def oublier_proprietaire():
 # =====================================================
 # MODÈLES
 # =====================================================
-def get_llm(fournisseur="groq", temp=0.2, modele_force=None):
+def _max_tokens_defaut():
+    try:
+        v = int(secret("LLM_MAX_TOKENS", "1600") or 0)
+    except Exception:
+        v = 1600
+    return max(0, min(v, 8192))
+
+
+def get_llm(fournisseur="groq", temp=0.2, modele_force=None, max_tokens=None):
     modele = (modele_force or MODELES[fournisseur]).strip()
+    plafond = _max_tokens_defaut() if max_tokens is None else max(0, int(max_tokens or 0))
+    kw_opt = {"max_tokens": plafond} if plafond > 0 else {}
     if fournisseur == "ollama":
         base_url = secret("OLLAMA_BASE_URL", "http://localhost:11434").strip() or "http://localhost:11434"
-        return LLM(model=modele, temperature=temp, base_url=base_url)
+        try:
+            return LLM(model=modele, temperature=temp, base_url=base_url, **kw_opt)
+        except TypeError:
+            return LLM(model=modele, temperature=temp, base_url=base_url)
     cles = {
         "groq": os.environ.get("GROQ_API_KEY"),
         "gemini": os.environ.get("GEMINI_API_KEY"),
         "openrouter": os.environ.get("OPENROUTER_API_KEY"),
     }
-    return LLM(model=modele, temperature=temp, api_key=cles[fournisseur])
+    try:
+        return LLM(model=modele, temperature=temp, api_key=cles[fournisseur], **kw_opt)
+    except TypeError:
+        return LLM(model=modele, temperature=temp, api_key=cles[fournisseur])
 
 
 # =====================================================
@@ -1365,20 +1382,21 @@ def lire_page(url):
     if code >= 400:
         return f"Page inaccessible (code {code})."
     a = _analyser_html(texte, finale)
+    extrait = re.sub(r"\s+", " ", a["texte"]).strip()[:1100]
     return (
         f"Adresse : {a['url']}\n"
         f"Titre : {a['titre']}\n"
-        f"Description : {a['description']}\n"
-        f"E-mails publics trouvés : {', '.join(a['emails']) or 'aucun'}\n"
-        f"Extrait : {a['texte'][:1500]}"
+        f"Description : {a['description'][:260]}\n"
+        f"E-mails publics trouvés : {', '.join(a['emails'][:8]) or 'aucun'}\n"
+        f"Extrait : {extrait}"
     )
 
 
-def resume_recherche(requete, n=8):
+def resume_recherche(requete, n=5):
     res = _chercher(requete, n)
     if not res:
         return "Aucun résultat."
-    return "\n".join(f"{i}. {r['titre']}\n   {r['lien']}\n   {r['extrait'][:200]}" for i, r in enumerate(res, 1))
+    return "\n".join(f"{i}. {r['titre']}\n   {r['lien']}\n   {r['extrait'][:160]}" for i, r in enumerate(res, 1))
 
 
 def audit_visibilite(url=""):
@@ -2666,19 +2684,32 @@ def chariow_ventes_outil(periode: str = "30j") -> str:
 
 
 @tool("Rechercher sur le web")
-def rechercher_web_outil(requete: str, nombre: int = 8) -> str:
-    """Cherche sur le web (titres, adresses, extraits). Sert à trouver des entreprises, des clients potentiels, des tendances. Donne toujours les adresses (URL) comme sources."""
+def rechercher_web_outil(requete: str, nombre: int = 5) -> str:
+    """Cherche sur le web (titres, adresses, extraits). Résultat mis en cache 10 min pour économiser requêtes et tokens. Donne toujours les URL comme sources."""
     try:
-        return resume_recherche(requete, max(1, min(int(nombre), 10)))
+        n = max(1, min(int(nombre or 5), 8))
+        q_norm = re.sub(r"\s+", " ", str(requete or "").strip().lower())
+        cle = f"web:{q_norm}:{n}"
+        return ma.CACHE_OUTILS.obtenir_ou_calculer(
+            cle,
+            lambda: ma.compacter_sortie_outil(resume_recherche(requete, n), max_chars=2200),
+            ttl=600.0,
+        )
     except Exception as e:
         return f"Recherche impossible : {e}. Le service gratuit de recherche est limité : réessaie plus tard ou utilise les informations déjà disponibles."
 
 
 @tool("Lire une page web")
 def lire_page_outil(url: str) -> str:
-    """Lit une page web publique : titre, description, e-mails professionnels publiés, extrait du texte. À utiliser pour vérifier ce qu'une entreprise fait avant de la contacter."""
+    """Lit une page web publique (titre, description, e-mails publics, extrait compacté, mis en cache 10 min). À utiliser pour vérifier une page sans relire deux fois la même URL."""
     try:
-        return lire_page(url)
+        cle = f"page:{str(url or '').strip().lower()}"
+        return ma.CACHE_OUTILS.obtenir_ou_calculer(
+            cle,
+            lambda: ma.compacter_sortie_outil(lire_page(url), max_chars=2000),
+            ttl=600.0,
+            cacher_si=lambda s: bool(s and not s.startswith(("Page inaccessible", "Lecture impossible", "Erreur"))),
+        )
     except Exception as e:
         return f"Lecture impossible : {e}"
 
@@ -2767,9 +2798,9 @@ def creer_logiciel(nom: str, code: str, extension: str = "html") -> str:
 # =====================================================
 # --- GITHUB START ---
 GITHUB_MAX_OCTETS = 5 * 1024 * 1024
-GITHUB_MAX_LIGNES_LECTURE = 250
-GITHUB_MAX_CHARS_LECTURE = 12_000
-GITHUB_MAX_ENTREES_LISTE = 200
+GITHUB_MAX_LIGNES_LECTURE = 120
+GITHUB_MAX_CHARS_LECTURE = 4_800
+GITHUB_MAX_ENTREES_LISTE = 80
 GITHUB_MAX_FICHIERS_RECHERCHE = 30
 GITHUB_MAX_OCTETS_RECHERCHE = 500_000
 GITHUB_FICHIERS_PROTEGES_SUPPRESSION = {"app.py", "requirements.txt"}
@@ -3740,32 +3771,58 @@ def github_creer_pull_request(titre, description, branche_source, branche_cible=
 
 @tool("Lister les fichiers GitHub")
 def lister_fichiers_github(dossier: str = "", branche: str = "", recursif: bool = False) -> str:
-    """Liste les fichiers et dossiers du dépôt GitHub. Laisse 'dossier' vide pour la racine. Mets recursif=True pour voir toute l'arborescence."""
-    return github_lister_fichiers(dossier, branche, bool(recursif))
+    """Liste les fichiers et dossiers du dépôt GitHub (mis en cache 5 min). Laisse 'dossier' vide pour la racine."""
+    cle = f"gh:list:{dossier.strip()}:{branche.strip()}:{int(bool(recursif))}"
+    return ma.CACHE_OUTILS.obtenir_ou_calculer(
+        cle,
+        lambda: ma.compacter_sortie_outil(github_lister_fichiers(dossier, branche, bool(recursif)), max_chars=2800, note_suite="précise un sous-dossier"),
+        ttl=300.0,
+    )
 
 
 @tool("Lire un fichier GitHub")
 def lire_fichier(chemin_fichier: str, debut_ligne: int = 1, fin_ligne: int = 0, branche: str = "") -> str:
-    """Lit un fichier texte sur le dépôt GitHub (numéroté par ligne). Pour un gros fichier comme app.py, utilise debut_ligne et fin_ligne (250 lignes max par appel)."""
-    return github_lire_fichier(chemin_fichier, debut_ligne, fin_ligne, branche)
+    """Lit un fichier texte sur le dépôt GitHub (numéroté, 120 lignes max / 4800 car. par appel, mis en cache 5 min). Utilise debut_ligne et fin_ligne pour ne lire que l'utile."""
+    d_l = max(1, int(debut_ligne or 1))
+    f_l = max(0, int(fin_ligne or 0))
+    cle = f"gh:read:{chemin_fichier.strip()}:{d_l}:{f_l}:{branche.strip()}"
+    return ma.CACHE_OUTILS.obtenir_ou_calculer(
+        cle,
+        lambda: github_lire_fichier(chemin_fichier, d_l, f_l, branche),
+        ttl=300.0,
+    )
 
 
 @tool("Chercher dans le depot GitHub")
-def chercher_dans_github(requete: str, dossier: str = "", branche: str = "", max_resultats: int = 20) -> str:
-    """Cherche un mot, une fonction ou un texte dans les noms et contenus des fichiers du dépôt GitHub (retourne fichier:ligne: extrait)."""
-    return github_chercher(requete, dossier, branche, max_resultats)
+def chercher_dans_github(requete: str, dossier: str = "", branche: str = "", max_resultats: int = 12) -> str:
+    """Cherche un mot, une fonction ou un texte dans le dépôt GitHub (fichier:ligne: extrait, mis en cache 5 min). À utiliser AVANT de lire un gros fichier."""
+    lim = max(1, min(int(max_resultats or 12), 20))
+    cle = f"gh:search:{requete.strip().lower()}:{dossier.strip()}:{branche.strip()}:{lim}"
+    return ma.CACHE_OUTILS.obtenir_ou_calculer(
+        cle,
+        lambda: ma.compacter_sortie_outil(github_chercher(requete, dossier, branche, lim), max_chars=2600, note_suite="précise dossier ou requête"),
+        ttl=300.0,
+    )
 
 
 @tool("Voir branches et commits GitHub")
-def historique_github(limite: int = 10, branche: str = "") -> str:
-    """Affiche les branches du dépôt GitHub et les derniers commits (SHA, date, auteur, message)."""
-    return github_historique(limite, branche)
+def historique_github(limite: int = 8, branche: str = "") -> str:
+    """Affiche les branches du dépôt GitHub et les derniers commits (mis en cache 3 min)."""
+    lim = max(1, min(int(limite or 8), 15))
+    cle = f"gh:hist:{lim}:{branche.strip()}"
+    return ma.CACHE_OUTILS.obtenir_ou_calculer(
+        cle,
+        lambda: ma.compacter_sortie_outil(github_historique(lim, branche), max_chars=2000),
+        ttl=180.0,
+    )
 
 
 @tool("Modifier ou creer un fichier GitHub")
 def ecrire_fichier(chemin_fichier: str, nouveau_contenu: str, message_commit: str = "", branche: str = "") -> str:
     """Crée un nouveau fichier ou remplace le contenu COMPLET d'un petit fichier sur GitHub. Pour modifier un gros fichier existant (ex. app.py), utilise plutôt 'Modifier une partie d'un fichier GitHub'. Vérifie la syntaxe Python/JSON avant commit."""
-    return github_ecrire_fichier(chemin_fichier, nouveau_contenu, message_commit, branche)
+    res = github_ecrire_fichier(chemin_fichier, nouveau_contenu, message_commit, branche)
+    ma.CACHE_OUTILS.invalider_prefixe("gh:")
+    return res
 
 
 @tool("Modifier une partie d'un fichier GitHub")
@@ -3773,19 +3830,25 @@ def modifier_partie_fichier_github(
     chemin_fichier: str, ancien_texte: str, nouveau_texte: str, message_commit: str = "", branche: str = ""
 ) -> str:
     """Modifie de façon ciblée un fichier existant sur GitHub en remplaçant une occurrence UNIQUE de ancien_texte par nouveau_texte (sans préfixes 'N | '). À privilégier sur les gros fichiers comme app.py. Vérifie la syntaxe Python/JSON avant commit."""
-    return github_modifier_partie(chemin_fichier, ancien_texte, nouveau_texte, message_commit, branche)
+    res = github_modifier_partie(chemin_fichier, ancien_texte, nouveau_texte, message_commit, branche)
+    ma.CACHE_OUTILS.invalider_prefixe("gh:")
+    return res
 
 
 @tool("Supprimer un fichier GitHub")
 def supprimer_fichier_github(chemin_fichier: str, message_commit: str = "", branche: str = "") -> str:
     """Supprime un fichier du dépôt GitHub (app.py et requirements.txt sont protégés contre la suppression)."""
-    return github_supprimer_fichier(chemin_fichier, message_commit, branche)
+    res = github_supprimer_fichier(chemin_fichier, message_commit, branche)
+    ma.CACHE_OUTILS.invalider_prefixe("gh:")
+    return res
 
 
 @tool("Creer une branche GitHub")
 def creer_branche_github(nom_branche: str, depuis_branche: str = "") -> str:
     """Crée une nouvelle branche sur le dépôt GitHub (utile pour préparer une modification sans toucher directement à la branche principale)."""
-    return github_creer_branche(nom_branche, depuis_branche)
+    res = github_creer_branche(nom_branche, depuis_branche)
+    ma.CACHE_OUTILS.invalider_prefixe("gh:")
+    return res
 
 
 @tool("Creer une pull request GitHub")
@@ -3830,14 +3893,20 @@ def _parse_lignes_paires(texte, sep="::"):
 
 
 def _bloc_memoire_agents(requete):
-    rappel = ma.rappeler_memoire_agents(requete, n=5)
-    return f"\n\nMémoire persistante des agents (missions passées) :\n{rappel}" if rappel else ""
+    rappel = ma.rappeler_memoire_agents(requete, n=3)
+    if not rappel:
+        return ""
+    rappel_court = ma.compacter_sortie_outil(rappel, max_chars=900)
+    return f"\n\nMémoire persistante (extraits utiles) :\n{rappel_court}"
 
 
 def _statut_memoire_resume():
+    actif_cfg = secret("CREWAI_MEMORY", "oui").strip().lower()
+    if actif_cfg in ("non", "false", "0", "off", "no"):
+        return "SQLite persistant ✅ (memory=True désactivée via CREWAI_MEMORY=non)"
     opts = ma.options_memoire_crew(secret)
     if not opts.get("memory"):
-        return "désactivée (CREWAI_MEMORY=non) · SQLite disponible"
+        return "SQLite persistant ✅ (mode éco : pas d'embedder OpenAI/Gemini/Ollama → zéro double appel LLM)"
     emb = opts.get("embedder")
     if emb:
         prov = emb.get("provider", "?")
@@ -4147,18 +4216,28 @@ OUTILS_CONFORMITE = [scanner_conformite_url_outil]
 
 # --- Outils SEO & Recherche ciblée : WebsiteSearchTool + Google Keyword Planner ---
 @tool("WebsiteSearchTool recherche dans un site web")
-def rechercher_site_web_outil(url: str, requete: str, max_pages: int = 4) -> str:
-    """Recherche des passages précis à l'intérieur d'un site web donné (utilise crewai_tools.WebsiteSearchTool si installé + embedder, sinon crawl interne même domaine + scoring + repli site:domaine)."""
+def rechercher_site_web_outil(url: str, requete: str, max_pages: int = 3) -> str:
+    """Recherche des passages précis à l'intérieur d'un site web donné (mis en cache 10 min, sortie compactée)."""
     try:
-        return ma.rechercher_dans_site_web(
-            url=url,
-            requete=requete,
-            telecharger_fn=_telecharger_html_brut,
-            chercher_fn=_chercher,
-            verif_url_fn=_url_publique,
-            secret_fn=secret,
-            website_tool_cls=WebsiteSearchTool,
-            max_pages=int(max_pages or 4),
+        mp = max(1, min(int(max_pages or 3), 5))
+        q_norm = re.sub(r"\s+", " ", str(requete or "").strip().lower())
+        cle = f"site:{str(url or '').strip().lower()}:{q_norm}:{mp}"
+        return ma.CACHE_OUTILS.obtenir_ou_calculer(
+            cle,
+            lambda: ma.compacter_sortie_outil(
+                ma.rechercher_dans_site_web(
+                    url=url,
+                    requete=requete,
+                    telecharger_fn=_telecharger_html_brut,
+                    chercher_fn=_chercher,
+                    verif_url_fn=_url_publique,
+                    secret_fn=secret,
+                    website_tool_cls=WebsiteSearchTool,
+                    max_pages=mp,
+                ),
+                max_chars=2600,
+            ),
+            ttl=600.0,
         )
     except Exception as e:
         return f"Erreur WebsiteSearchTool : {_masquer(e)}"
@@ -4170,27 +4249,35 @@ def google_keyword_planner_outil(
     pays: str = "FR",
     langue: str = "fr",
     url_site: str = "",
-    max_resultats: int = 25,
+    max_resultats: int = 20,
     inclure_youtube: bool = False,
     exporter_csv: bool = False,
 ) -> str:
-    """Trouve des idées de mots-clés SEO via Google Keyword Planner (API Google Ads officielle avec volumes mensuels, concurrence et CPC si configurée ; sinon repli gratuit Google Suggest sans JAMAIS inventer de volumes). mots_cles = termes séparés par des virgules. pays = code ISO (FR, MG, BE, CH, CA, US...)."""
+    """Trouve des idées de mots-clés SEO via Google Keyword Planner (API Google Ads officielle si configurée, sinon Google Suggest gratuit sans inventer de volumes ; mis en cache 15 min)."""
     try:
-        res = ma.rechercher_google_keyword_planner(
-            mots_cles=mots_cles,
-            secret_fn=secret,
-            url_site=url_site,
-            pays=pays,
-            langue=langue,
-            max_resultats=int(max_resultats or 25),
-            inclure_youtube=bool(inclure_youtube),
-            exporter_csv=bool(exporter_csv),
-            dossier_sortie=DOSSIER_FICHIERS,
-        )
+        mr = max(1, min(int(max_resultats or 20), 40))
+        mc_norm = re.sub(r"\s+", " ", str(mots_cles or "").strip().lower())
+        cle = f"kw:{mc_norm}:{pays.strip().upper()}:{langue.strip().lower()}:{url_site.strip().lower()}:{mr}:{int(bool(inclure_youtube))}"
+        def _exec_kw():
+            return ma.rechercher_google_keyword_planner(
+                mots_cles=mots_cles,
+                secret_fn=secret,
+                url_site=url_site,
+                pays=pays,
+                langue=langue,
+                max_resultats=mr,
+                inclure_youtube=bool(inclure_youtube),
+                exporter_csv=bool(exporter_csv),
+                dossier_sortie=DOSSIER_FICHIERS,
+            )
+        if exporter_csv:
+            res = _exec_kw()
+        else:
+            res = ma.CACHE_OUTILS.obtenir_ou_calculer(cle, lambda: ma.compacter_sortie_outil(_exec_kw(), max_chars=2800), ttl=900.0)
         m_csv = re.search(r"(/tmp/agence_fichiers/keywords_[^\s`'\"()]+\.csv)", res)
         if m_csv and os.path.isfile(m_csv.group(1)):
             livrer(m_csv.group(1), f"🔑 Mots-clés SEO : {mots_cles[:120]}")
-        return res
+        return ma.compacter_sortie_outil(res, max_chars=2800) if exporter_csv else res
     except Exception as e:
         return f"Erreur Google Keyword Planner : {_masquer(e)}"
 
@@ -4214,7 +4301,10 @@ OUTILS_KEYWORD_PLANNER = [google_keyword_planner_outil, analyser_csv_keyword_pla
 # =====================================================
 REGLE_STRICTE = (
     "Si tu ne sais pas ou si tu n'as pas l'outil, dis-le clairement. "
-    "N'invente JAMAIS de fausses données."
+    "N'invente JAMAIS de fausses données. "
+    "ÉCONOMIE DE TOKENS/REQUÊTES : réfléchis avant d'agir, ne répète JAMAIS un appel d'outil déjà fait, "
+    "lis uniquement les lignes nécessaires (cherche d'abord le numéro de ligne sur les gros fichiers), "
+    "sois concis et donne ta réponse finale dès que tu as les faits vérifiés."
 )
 
 
@@ -4227,10 +4317,53 @@ def _max_iter_agent():
     if force is not None:
         return int(force)
     try:
-        val = int(secret("AGENT_MAX_ITER", "15") or 15)
+        val = int(secret("AGENT_MAX_ITER", "8") or 8)
     except Exception:
-        val = 15
-    return max(5, min(val, 30))
+        val = 8
+    return max(3, min(val, 25))
+
+
+def _max_rpm_crew():
+    """Cadence max requêtes/minute par Crew (défaut 4 pour éviter les 429 sur les paliers gratuits)."""
+    try:
+        val = int(secret("CREW_MAX_RPM", "4") or 4)
+    except Exception:
+        val = 4
+    return max(1, min(val, 30))
+
+
+def _guardrail_retries():
+    """Relances max par guardrail qualité (défaut 1 pour ne pas tripler les appels LLM)."""
+    try:
+        val = int(secret("GUARDRAIL_MAX_RETRIES", "1") or 1)
+    except Exception:
+        val = 1
+    return max(0, min(val, 3))
+
+
+def _cle_cooldown_llm(fournisseur, modele):
+    return f"{str(fournisseur or '').strip().lower()}:{str(modele or '').strip().lower()}"
+
+
+def _marquer_si_sature(fournisseur, modele, err):
+    """Enregistre un cooldown adapté si l'erreur indique un quota saturé (429 TPM ou TPD)."""
+    if not ma.est_erreur_quota(err):
+        return
+    delai = ma.extraire_delai_retry(err, max_sec=12.0)
+    if ma.est_erreur_quota_jour(err):
+        duree = 300.0
+    elif delai > 0:
+        duree = max(15.0, delai + 5.0)
+    else:
+        duree = 45.0
+    ma.marquer_fournisseur_sature(_cle_cooldown_llm(fournisseur, modele), secondes=duree)
+
+
+def _modele_principal_crew():
+    mode = secret("LLM_AGENTS", "groq").strip().lower()
+    if mode == "ollama":
+        return ("ollama", MODELES["ollama"])
+    return ("groq", (MODELES.get("groq") or "").strip())
 
 
 def _llm_agent(fournisseur, temp):
@@ -4249,46 +4382,126 @@ def _llm_agent(fournisseur, temp):
     return get_llm(fournisseur, temp)
 
 
-def _candidats_secours_tool_use():
-    """Liste ordonnée de replis ((fournisseur, modele) | None, sans_memoire, max_iter) après un `tool_use_failed`."""
+def _candidats_secours_tool_use(motif="tool_use"):
+    """Liste ordonnée de replis ((fournisseur, modele) | None, sans_memoire, max_iter) filtrée par cooldown.
+    `motif` ∈ {'tool_use', 'quota', 'taille'}."""
     secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
+    eco_groq = secret("MODEL_GROQ_ECO", MODEL_GROQ_ECO_DEFAUT).strip() or MODEL_GROQ_ECO_DEFAUT
     groq_actuel = (MODELES.get("groq") or "").strip()
     a_groq = bool(os.environ.get("GROQ_API_KEY", "").strip())
     a_gemini = bool(os.environ.get("GEMINI_API_KEY", "").strip())
     a_or = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
-    candidats = []
-    if a_groq and secours_groq != groq_actuel:
-        candidats.append((("groq", secours_groq), False, 18))
-    if a_gemini:
-        candidats.append((("gemini", MODELES["gemini"]), False, 18))
-    if a_or:
-        candidats.append((("openrouter", MODELES["openrouter"]), False, 18))
-    if a_groq:
-        candidats.append((("groq", secours_groq), True, 20))
-    if not candidats:
-        candidats.append((None, True, 20))
+
+    bruts = []
+    if motif == "quota":
+        if a_gemini:
+            bruts.append((("gemini", MODELES["gemini"]), True, _max_iter_agent()))
+        if a_or:
+            bruts.append((("openrouter", MODELES["openrouter"]), True, _max_iter_agent()))
+        if a_groq and eco_groq != groq_actuel:
+            bruts.append((("groq", eco_groq), True, _max_iter_agent()))
+    elif motif == "taille":
+        if a_gemini:
+            bruts.append((("gemini", MODELES["gemini"]), True, _max_iter_agent()))
+        if a_or:
+            bruts.append((("openrouter", MODELES["openrouter"]), True, _max_iter_agent()))
+        if a_groq:
+            bruts.append((("groq", eco_groq if eco_groq != groq_actuel else groq_actuel), True, max(4, _max_iter_agent() - 2)))
+    else:
+        if a_groq and secours_groq != groq_actuel:
+            bruts.append((("groq", secours_groq), False, max(10, _max_iter_agent() + 2)))
+        if a_gemini:
+            bruts.append((("gemini", MODELES["gemini"]), False, max(10, _max_iter_agent() + 2)))
+        if a_or:
+            bruts.append((("openrouter", MODELES["openrouter"]), False, max(10, _max_iter_agent() + 2)))
+        if a_groq:
+            bruts.append((("groq", secours_groq), True, max(12, _max_iter_agent() + 4)))
+
+    candidats, vus = [], set()
+    for pair, sm, mi in bruts:
+        if pair is not None:
+            cle = _cle_cooldown_llm(pair[0], pair[1])
+            if ma.fournisseur_est_sature(cle, compter=True):
+                continue
+        sig = (pair, sm)
+        if sig not in vus:
+            vus.add(sig)
+            candidats.append((pair, sm, mi))
+    if not candidats and motif == "tool_use":
+        candidats.append((None, True, max(10, _max_iter_agent() + 2)))
     return candidats
 
 
 def _executer_crew_robuste(fabrique_run):
-    """Exécute un workflow CrewAI et bascule automatiquement sur un modèle de secours en cas de `tool_use_failed` Groq."""
-    try:
-        return fabrique_run(False)
-    except Exception as err_orig:
-        if not ma.est_erreur_tool_use(err_orig):
-            raise
-        for force_llm, sans_mem, max_it in _candidats_secours_tool_use():
-            tok_llm = _LLM_FORCE_CTX.set(force_llm) if force_llm is not None else None
-            tok_it = _MAX_ITER_FORCE_CTX.set(max_it)
+    """Exécute un workflow CrewAI sans gaspiller de requêtes :
+    - Si le modèle principal est déjà en cooldown 429, démarre directement sur un secours sain.
+    - Bascule automatiquement sur `tool_use_failed`, `429` (quota) ou `413` (prompt trop long),
+      avec un maximum de 3 essais de repli (2 sur quota/taille) pour ne jamais marteler une API saturée."""
+    prov_init, mod_init = _modele_principal_crew()
+    cle_init = _cle_cooldown_llm(prov_init, mod_init)
+    if ma.fournisseur_est_sature(cle_init, compter=False):
+        sains = _candidats_secours_tool_use("quota")
+        if sains:
+            pair0, sm0, mi0 = sains[0]
+            ma.fournisseur_est_sature(cle_init, compter=True)
+            ma.enregistrer_usage_llm(bascule=True)
+            tok_l = _LLM_FORCE_CTX.set(pair0) if pair0 is not None else None
+            tok_i = _MAX_ITER_FORCE_CTX.set(mi0)
             try:
-                return fabrique_run(sans_mem)
-            except Exception:
-                continue
+                return fabrique_run(sm0)
+            except Exception as err_pre:
+                if pair0 is not None:
+                    _marquer_si_sature(pair0[0], pair0[1], err_pre)
+                err_orig = err_pre
             finally:
-                if tok_llm is not None:
-                    _LLM_FORCE_CTX.reset(tok_llm)
-                _MAX_ITER_FORCE_CTX.reset(tok_it)
+                if tok_l is not None:
+                    _LLM_FORCE_CTX.reset(tok_l)
+                _MAX_ITER_FORCE_CTX.reset(tok_i)
+        else:
+            err_orig = None
+    else:
+        err_orig = None
+
+    if err_orig is None:
+        try:
+            return fabrique_run(False)
+        except Exception as e:
+            err_orig = e
+            _marquer_si_sature(prov_init, mod_init, e)
+
+    if ma.est_erreur_tool_use(err_orig):
+        motif, max_essais = "tool_use", 3
+    elif ma.est_erreur_quota(err_orig):
+        motif, max_essais = "quota", 2
+    elif ma.est_erreur_taille_contexte(err_orig):
+        motif, max_essais = "taille", 2
+    else:
         raise err_orig
+
+    candidats = _candidats_secours_tool_use(motif)[:max_essais]
+    for force_llm, sans_mem, max_it in candidats:
+        ma.enregistrer_usage_llm(bascule=True)
+        tok_llm = _LLM_FORCE_CTX.set(force_llm) if force_llm is not None else None
+        tok_it = _MAX_ITER_FORCE_CTX.set(max_it)
+        try:
+            return fabrique_run(sans_mem)
+        except Exception as e_sec:
+            if force_llm is not None:
+                _marquer_si_sature(force_llm[0], force_llm[1], e_sec)
+            continue
+        finally:
+            if tok_llm is not None:
+                _LLM_FORCE_CTX.reset(tok_llm)
+            _MAX_ITER_FORCE_CTX.reset(tok_it)
+
+    # Si c'est un très court blocage TPM (≤ 10s) et qu'aucun modèle de secours n'était dispo, 1 seule attente propre
+    if motif == "quota" and not candidats:
+        delai = ma.extraire_delai_retry(err_orig, max_sec=10.0)
+        if delai > 0:
+            time.sleep(delai + 0.5)
+            ma.enregistrer_usage_llm(bascule=True)
+            return fabrique_run(True)
+    raise err_orig
 
 
 def creer_tous_agents():
@@ -4544,11 +4757,19 @@ def creer_tous_agents():
     max_it = _max_iter_agent()
     for ag in tous.values():
         try:
-            ag.max_iter = max_it  # assez large pour éviter les coupures tool_choice=none prématurées
+            ag.max_iter = max_it  # borne les étapes pour éviter tout gaspillage de requêtes
         except Exception:
             pass
         try:
-            ag.max_retry_limit = 2
+            ag.max_retry_limit = 1
+        except Exception:
+            pass
+        try:
+            ag.respect_context_window = True
+        except Exception:
+            pass
+        try:
+            ag.cache = True
         except Exception:
             pass
     ctx = _ctx_marque()
@@ -4612,7 +4833,8 @@ def _lancer_equipe(ordre_du_patron, options=None):
                 tasks=[tache],
                 process=Process.hierarchical,
                 manager_agent=tous["responsable"],
-                max_rpm=10,
+                max_rpm=_max_rpm_crew(),
+                cache=True,
                 **opts_mem,
                 **opts_extra,
             ),
@@ -4658,6 +4880,7 @@ def lancer_mission(ordre_du_patron, agent="equipe", suivi=None):
         tache = ma.creer_tache_avec_guardrail(
             Task,
             guardrail_fn=guardrail_fn,
+            max_retries=_guardrail_retries(),
             description=f"Mission du patron : {ordre_du_patron}{mem_ctx}\n\n{CONSIGNE_SOLO}",
             expected_output="Un compte rendu clair et vérifiable : ce qui a été fait, les chemins des fichiers créés, et ce qui attend la validation du patron.",
             agent=spec,
@@ -4667,7 +4890,8 @@ def lancer_mission(ordre_du_patron, agent="equipe", suivi=None):
                 agents=[spec],
                 tasks=[tache],
                 process=Process.sequential,
-                max_rpm=10,
+                max_rpm=_max_rpm_crew(),
+                cache=True,
                 **opts_mem,
                 **options,
             ),
@@ -4691,6 +4915,7 @@ def lancer_pack_marketing(offre, suivi=None):
         t_marche = ma.creer_tache_avec_guardrail(
             Task,
             guardrail_fn=ma.valider_marche,
+            max_retries=_guardrail_retries(),
             description=(
                 f"Offre à analyser : {offre}{mem_ctx}\n\n"
                 "Tâche 1/4 — Analyse de marché (utilise 'Rechercher sur le web' pour des faits réels) :\n"
@@ -4704,6 +4929,7 @@ def lancer_pack_marketing(offre, suivi=None):
         t_audience = ma.creer_tache_avec_guardrail(
             Task,
             guardrail_fn=ma.valider_audience,
+            max_retries=_guardrail_retries(),
             description=(
                 f"Offre : {offre}\n\n"
                 "Tâche 2/4 — Recherche d'audience (utilise 'Rechercher sur le web') :\n"
@@ -4717,6 +4943,7 @@ def lancer_pack_marketing(offre, suivi=None):
         t_contenu = ma.creer_tache_avec_guardrail(
             Task,
             guardrail_fn=ma.valider_contenu,
+            max_retries=_guardrail_retries(),
             description=(
                 f"Offre : {offre}\n\n"
                 "Tâche 3/4 — Contenu :\n"
@@ -4730,6 +4957,7 @@ def lancer_pack_marketing(offre, suivi=None):
         t_partenaires = ma.creer_tache_avec_guardrail(
             Task,
             guardrail_fn=ma.valider_partenaires,
+            max_retries=_guardrail_retries(),
             description=(
                 f"Offre : {offre}\n\n"
                 "Tâche 4/4 — Partenaires :\n"
@@ -4745,7 +4973,8 @@ def lancer_pack_marketing(offre, suivi=None):
                 agents=[marketeur],
                 tasks=[t_marche, t_audience, t_contenu, t_partenaires],
                 process=Process.sequential,
-                max_rpm=10,
+                max_rpm=_max_rpm_crew(),
+                cache=True,
                 **opts_mem,
                 **options,
             ),
@@ -4800,7 +5029,7 @@ def lancer_montage_video(demande, suivi=None):
             agent=monteur,
         )
         return ma.executer_crew_avec_memoire(
-            lambda opts_mem: Crew(agents=[monteur], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+            lambda opts_mem: Crew(agents=[monteur], tasks=[tache], process=Process.sequential, max_rpm=_max_rpm_crew(), cache=True, **opts_mem, **options),
             secret_fn=secret,
             agent_nom="monteur_video",
             sujet=f"Montage: {demande[:90]}",
@@ -4830,6 +5059,7 @@ def lancer_projet_codeur(demande, suivi=None):
         t_exec = ma.creer_tache_avec_guardrail(
             Task,
             guardrail_fn=ma.valider_code_complet,
+            max_retries=_guardrail_retries(),
             description=(
                 f"Demande technique : {demande}\n\n"
                 "Étapes 3, 4 & 5 — EXECUTE → VERIFY → REPAIR :\n"
@@ -4843,7 +5073,7 @@ def lancer_projet_codeur(demande, suivi=None):
             context=[t_plan],
         )
         return ma.executer_crew_avec_memoire(
-            lambda opts_mem: Crew(agents=[codeur], tasks=[t_plan, t_exec], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+            lambda opts_mem: Crew(agents=[codeur], tasks=[t_plan, t_exec], process=Process.sequential, max_rpm=_max_rpm_crew(), cache=True, **opts_mem, **options),
             secret_fn=secret,
             agent_nom="codeur",
             sujet=f"Projet codeur: {demande[:90]}",
@@ -4864,6 +5094,7 @@ def lancer_analyse_youtube(niche_ou_chaines, offre="", suivi=None):
         tache = ma.creer_tache_avec_guardrail(
             Task,
             guardrail_fn=ma.valider_analyse_youtube,
+            max_retries=_guardrail_retries(),
             description=(
                 f"Cible YouTube (niche ou URLs de chaînes) : {niche_ou_chaines}\n"
                 + (f"Offre / e-book à promouvoir : {offre}\n" if offre else "")
@@ -4879,7 +5110,7 @@ def lancer_analyse_youtube(niche_ou_chaines, offre="", suivi=None):
             agent=analyste,
         )
         return ma.executer_crew_avec_memoire(
-            lambda opts_mem: Crew(agents=[analyste], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+            lambda opts_mem: Crew(agents=[analyste], tasks=[tache], process=Process.sequential, max_rpm=_max_rpm_crew(), cache=True, **opts_mem, **options),
             secret_fn=secret,
             agent_nom="analyste_youtube",
             sujet=f"YouTube: {niche_ou_chaines[:90]}",
@@ -4903,6 +5134,7 @@ def lancer_audit_conformite(cible_url, suivi=None):
         tache = ma.creer_tache_avec_guardrail(
             Task,
             guardrail_fn=ma.valider_audit_conformite,
+            max_retries=_guardrail_retries(),
             description=(
                 f"Cible à auditer : {cible_url}{mem_ctx}\n\n"
                 "Si la cible contient une URL, appelle D'ABORD 'Scanner la conformite d une URL'.\n"
@@ -4920,7 +5152,7 @@ def lancer_audit_conformite(cible_url, suivi=None):
             agent=auditeur,
         )
         return ma.executer_crew_avec_memoire(
-            lambda opts_mem: Crew(agents=[auditeur], tasks=[tache], process=Process.sequential, max_rpm=10, **opts_mem, **options),
+            lambda opts_mem: Crew(agents=[auditeur], tasks=[tache], process=Process.sequential, max_rpm=_max_rpm_crew(), cache=True, **opts_mem, **options),
             secret_fn=secret,
             agent_nom="auditeur_conformite",
             sujet=f"Conformité: {cible_url[:90]}",
@@ -4999,9 +5231,9 @@ def lancer_orchestrateur_flow(sujet, mode="parallele", inclure_audit=True, on_et
 # --- CONVERSATION START ---
 FICHIER_MEMOIRE = os.path.join(DOSSIER_FICHIERS, "memoire_chat.json")
 MEMOIRE_MAX_MESSAGES = 60
-MEMOIRE_MAX_CHARS_MSG = 3000
-MEMOIRE_MAX_ENVOI = 30
-MEMOIRE_BUDGET_CONTEXTE = 18_000
+MEMOIRE_MAX_CHARS_MSG = 1500
+MEMOIRE_MAX_ENVOI = 12
+MEMOIRE_BUDGET_CONTEXTE = 6_000
 MEMOIRE_VERROU = threading.Lock()
 _VERROUS_CHATS = {}
 _VERROUS_CHATS_LOCK = threading.Lock()
@@ -5173,8 +5405,18 @@ def expliquer_erreur(e):
     est_err_llm_http = any(k in bas for k in ("litellm.", "groqexception", "badrequesterror", "invalid_request_error"))
     if not est_err_llm_http and any(k in bas for k in ("github", "github_token", "repo_name", "pygithub")):
         return f"Problème d'accès GitHub : {t[:250]} (vérifie GITHUB_TOKEN et REPO_NAME dans les secrets Streamlit)."
-    if "429" in bas or "quota" in bas or ("rate" in bas and "limit" in bas):
-        return "Les modèles gratuits sont saturés (limite par minute ou par jour). Réessaie dans quelques minutes."
+    if ma.est_erreur_taille_contexte(t):
+        return (
+            "Le message ou le contexte envoyé est trop long pour le palier gratuit (`413` / limite de tokens). "
+            "Envoie `/reset` sur Telegram pour alléger la conversation, ou cible une zone précise (ex. un fichier / plage de lignes)."
+        )
+    if ma.est_erreur_quota(t):
+        if ma.est_erreur_quota_jour(t):
+            return (
+                "Le quota journalier gratuit du modèle est épuisé (`TPD/RPD`). "
+                "Ajoute `GEMINI_API_KEY` ou `OPENROUTER_API_KEY` dans les secrets Streamlit (repli automatique), ou réessaie demain."
+            )
+        return "Les modèles gratuits sont temporairement saturés (limite par minute `429`). Réessaie dans 1 minute ou ajoute `GEMINI_API_KEY`."
     if "401" in bas or "api key" in bas or "api_key" in bas or "authentication" in bas:
         return "Une clé API est refusée : vérifie GROQ_API_KEY dans les secrets (et GEMINI_API_KEY si tu utilises Gemini)."
     if "404" in bas or "not found" in bas or "does not exist" in bas or "decommissioned" in bas:
@@ -5195,7 +5437,17 @@ def retenir(chat_id, role, contenu):
         _sauver_memoire_disque()
 
 
-def _historique_recent(chat_id, max_msgs=MEMOIRE_MAX_ENVOI, max_chars=MEMOIRE_BUDGET_CONTEXTE):
+def _historique_recent(chat_id, max_msgs=None, max_chars=None):
+    if max_msgs is None:
+        try:
+            max_msgs = max(2, min(int(secret("CHAT_MAX_MESSAGES", str(MEMOIRE_MAX_ENVOI)) or MEMOIRE_MAX_ENVOI), 40))
+        except Exception:
+            max_msgs = MEMOIRE_MAX_ENVOI
+    if max_chars is None:
+        try:
+            max_chars = max(1000, min(int(secret("CHAT_BUDGET_CHARS", str(MEMOIRE_BUDGET_CONTEXTE)) or MEMOIRE_BUDGET_CONTEXTE), 24_000))
+        except Exception:
+            max_chars = MEMOIRE_BUDGET_CONTEXTE
     with MEMOIRE_VERROU:
         brute = list(MEMOIRE.get(str(chat_id), [])[-max_msgs:])
     selection, total = [], 0
@@ -5329,6 +5581,21 @@ def _messages_sans_outils(messages):
     return copie
 
 
+def _compacter_messages_llm(messages, garder_recent=4, max_chars_msg=800):
+    """Réduit l'historique envoyé au LLM en cas d'erreur `413` / prompt trop volumineux."""
+    if not messages:
+        return []
+    debut = [dict(messages[0])] if messages[0].get("role") == "system" else []
+    reste = [dict(m) for m in (messages[1:] if debut else messages)]
+    if len(reste) > garder_recent + 1:
+        reste = reste[-(garder_recent + 1):]
+    for m in reste[:-1]:
+        c = str(m.get("content") or "")
+        if len(c) > max_chars_msg:
+            m["content"] = c[:max_chars_msg] + "…"
+    return debut + reste
+
+
 # ---- cerveau de la conversation ----
 def _appel_llm(messages):
     try:
@@ -5343,21 +5610,70 @@ def _appel_llm(messages):
     }
     fournisseurs = [f for f in ("groq", "gemini", "openrouter") if cles.get(f)] or ["groq", "gemini", "openrouter"]
     secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
+    eco_groq = secret("MODEL_GROQ_ECO", MODEL_GROQ_ECO_DEFAUT).strip() or MODEL_GROQ_ECO_DEFAUT
     derniere = None
     msgs_courants = messages
     vu_tool_use = False
-    for fournisseur in fournisseurs:
+
+    # Saute les modèles déjà connus comme saturés (cooldown 429) s'il reste un autre fournisseur sain
+    sains = [f for f in fournisseurs if not ma.fournisseur_est_sature(_cle_cooldown_llm(f, MODELES[f]), compter=False)]
+    if sains:
+        for f_skip in fournisseurs:
+            if f_skip not in sains:
+                ma.fournisseur_est_sature(_cle_cooldown_llm(f_skip, MODELES[f_skip]), compter=True)
+        ordre = sains
+    else:
+        ordre = fournisseurs
+
+    a_autre_fournisseur = len(ordre) > 1
+    for fournisseur in ordre:
+        mod_courant = MODELES[fournisseur]
         try:
+            ma.enregistrer_usage_llm()
             rep = str(get_llm(fournisseur, temp).call(msgs_courants)).strip()
             if rep:
                 return rep
         except Exception as e:
             derniere = e
+            if ma.est_erreur_quota(e):
+                _marquer_si_sature(fournisseur, mod_courant, e)
+                # S'il n'y a pas d'autre fournisseur sain (ex. clé Groq seule), bascule sur le modèle Groq éco (quota séparé)
+                if (
+                    fournisseur == "groq"
+                    and not a_autre_fournisseur
+                    and eco_groq != mod_courant
+                    and not ma.fournisseur_est_sature(_cle_cooldown_llm("groq", eco_groq), compter=True)
+                ):
+                    try:
+                        ma.enregistrer_usage_llm(bascule=True)
+                        ma.enregistrer_usage_llm()
+                        rep = str(get_llm("groq", temp, modele_force=eco_groq).call(msgs_courants)).strip()
+                        if rep:
+                            return rep
+                    except Exception as e_eco:
+                        _marquer_si_sature("groq", eco_groq, e_eco)
+                        derniere = e_eco
+                continue
+            if ma.est_erreur_taille_contexte(e):
+                msgs_comp = _compacter_messages_llm(msgs_courants)
+                if msgs_comp != msgs_courants:
+                    msgs_courants = msgs_comp
+                    try:
+                        ma.enregistrer_usage_llm(bascule=True)
+                        ma.enregistrer_usage_llm()
+                        rep = str(get_llm(fournisseur, temp).call(msgs_courants)).strip()
+                        if rep:
+                            return rep
+                    except Exception as e_cmp:
+                        derniere = e_cmp
+                continue
             if ma.est_erreur_tool_use(e):
                 vu_tool_use = True
-                msgs_courants = _messages_sans_outils(messages)
+                msgs_courants = _messages_sans_outils(msgs_courants)
                 if fournisseur == "groq":
                     try:
+                        ma.enregistrer_usage_llm(bascule=True)
+                        ma.enregistrer_usage_llm()
                         llm_sec = (
                             get_llm("groq", temp, modele_force=secours_groq)
                             if secours_groq != MODELES["groq"]
@@ -5368,6 +5684,24 @@ def _appel_llm(messages):
                             return rep
                     except Exception as e2:
                         derniere = e2
+    # Si tous les autres fournisseurs ont aussi échoué et que le modèle Groq éco n'a pas encore été tenté
+    if (
+        derniere is not None
+        and ma.est_erreur_quota(derniere)
+        and cles.get("groq")
+        and a_autre_fournisseur
+        and eco_groq != MODELES["groq"]
+        and not ma.fournisseur_est_sature(_cle_cooldown_llm("groq", eco_groq), compter=True)
+    ):
+        try:
+            ma.enregistrer_usage_llm(bascule=True)
+            ma.enregistrer_usage_llm()
+            rep = str(get_llm("groq", temp, modele_force=eco_groq).call(msgs_courants)).strip()
+            if rep:
+                return rep
+        except Exception as e_eco2:
+            _marquer_si_sature("groq", eco_groq, e_eco2)
+            derniere = e_eco2
     if vu_tool_use and derniere is not None:
         raise RuntimeError(f"Erreur tool_use_failed sur les modèles disponibles : {derniere}")
     raise RuntimeError(f"Aucun modèle disponible : {derniere}")
@@ -5460,8 +5794,19 @@ def _systeme(texte, autoriser_actions=True):
             f"Date du jour : {datetime.date.today().isoformat()}."
         )
 
-    infos = rechercher_connaissances(texte, 2)
-    infos = "" if infos.startswith(("La fiche marque", "Rien de pertinent")) else infos
+    txt_court = (texte or "").strip()
+    est_bavardage_court = len(txt_court) <= 32 and not re.search(
+        r"\b(github|git|repo|code|vente|prix|produit|client|prospect|video|ebook|youtube|tiktok|site|seo|marque|faq|mail|audit|flow|pack|stat|mem)\w*",
+        _normaliser(txt_court),
+    )
+    if est_bavardage_court:
+        infos = ""
+        bloc_fiche = ""
+    else:
+        infos = rechercher_connaissances(texte, 2)
+        infos = "" if infos.startswith(("La fiche marque", "Rien de pertinent")) else ma.compacter_sortie_outil(infos, max_chars=500)
+        fc = fiche_courte(700)
+        bloc_fiche = f"\nFiche marque du patron :\n{fc}\n" if fc else ""
     attente = decrire_attente()
     return (
         f"{style}\n\n"
@@ -5499,7 +5844,7 @@ def _systeme(texte, autoriser_actions=True):
         "- Rien n'est publié sur YouTube/TikTok sans l'accord du patron (inutile de le répéter à chaque message).\n\n"
         f"Date du jour : {datetime.date.today().isoformat()}."
         f"{_ctx_github(avec_outils=False)}\n"
-        + (f"\nFiche marque du patron :\n{fiche_courte(1200)}\n" if fiche_courte(1200) else "")
+        + bloc_fiche
         + (f"\nInfos pertinentes :\n{infos}\n" if infos else "")
         + (f"\nEn attente de validation :\n{attente}" if attente != "Rien en attente de validation." else "")
     )
@@ -5533,10 +5878,7 @@ def converser(chat_id, texte, envoyer, voix=False, autoriser_actions=True):
         try:
             sortie = _appel_llm(messages)
         except Exception as e:
-            if ma.est_erreur_tool_use(e):
-                envoyer("Oups, " + expliquer_erreur(e))
-            else:
-                envoyer("Oups, j'ai un petit blocage côté IA là (limite gratuite atteinte). Réessaie dans une minute 🙏")
+            envoyer("Oups, " + expliquer_erreur(e))
             return
 
         d = _parser_reponse_nova(sortie)
@@ -5630,6 +5972,7 @@ def converser(chat_id, texte, envoyer, voix=False, autoriser_actions=True):
                         res += "\n\n" + resume_ventes("30j")
                     except Exception:
                         pass
+                res += "\n\n" + ma.stats_economie_tokens()
             elif action == "memoire":
                 req_m = str(d.get("requete") or "").strip()
                 res = f"🧠 {_statut_memoire_resume()}\n\n" + (ma.rappeler_memoire_agents(req_m, n=6) or "Aucun souvenir enregistré pour l'instant.")
@@ -6136,6 +6479,7 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             morceaux.append(await asyncio.to_thread(resume_ventes, "30j"))
         except Exception as e:
             morceaux.append(f"Chariow : {_masquer(e)}")
+    morceaux.append(ma.stats_economie_tokens())
     await _envoyer_long_telegram(update.message, "\n\n".join(morceaux))
 
 
