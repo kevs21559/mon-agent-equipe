@@ -82,3 +82,37 @@ notification automatique ni de bouton de suivi dans l'interface.
 - Les journaux contiennent des demandes et baux privés : ne pas les publier.
 - Ne pas exposer le serveur HTTP directement à Internet ; HTTPS via reverse proxy,
   limites de débit et volume persistant sont requis pour le déploiement.
+
+## Démarrage automatique Windows (session utilisateur)
+
+Arrêter d'abord les serveurs/workers lancés manuellement avec Ctrl+C, afin de libérer
+le port 8765. Placer `demarrer_worker_auto.py` et `installer_demarrage_worker.ps1` à la
+racine du projet. Depuis cmd dans ce dossier :
+
+```cmd
+powershell -NoProfile -ExecutionPolicy Bypass -File .\installer_demarrage_worker.ps1
+```
+
+La dérogation de politique concerne ce processus uniquement ; elle ne modifie pas la
+politique permanente. Lire le script avant de l'exécuter. La tâche s'exécute avec les
+droits limités de l'utilisateur connecté, sans mot de passe stocké. Elle démarre
+immédiatement puis à chaque ouverture de session (pas avant connexion Windows).
+Le superviseur relance ses deux processus au maximum une fois toutes les 30 secondes.
+Les journaux sont dans `resultats_worker/demarrage.log` ; les surveiller et supprimer
+les anciennes lignes si nécessaire. La clé est dans `resultats_worker/liaison_locale.json` :
+fichier privé, ne jamais partager ce dossier. Utiliser uniquement une session Windows de
+confiance. Ne lancer qu'une instance ; le Planificateur empêche les doublons de la tâche.
+
+Vérifier dans PowerShell :
+
+```powershell
+Get-ScheduledTaskInfo -TaskName 'Agence-Worker-Video-Local'
+Get-Content .\resultats_worker\demarrage.log -Tail 20
+```
+
+Pour désactiver : ouvrir `taskschd.msc`, repérer `Agence-Worker-Video-Local`, cliquer
+Désactiver puis Fin. Vérifier dans le Gestionnaire des tâches que les processus Python
+correspondants sont arrêtés. Ne pas arrêter des processus Python sans vérifier leur
+ligne de commande. La tâche ne modifie pas la veille Windows et ne configure pas
+l'échange distant ; le montage exige toujours un PC allumé, une session ouverte et des
+clés IA locales valides.
