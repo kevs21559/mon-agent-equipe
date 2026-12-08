@@ -23,6 +23,7 @@ env/
 *.sqlite3
 memoire_chat.json
 crewai_memory/
+sorties_videos/
 dist/
 build/
 .DS_Store

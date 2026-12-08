@@ -2,6 +2,7 @@ import os
 import sys
 import ast
 import re
+import tempfile
 import time
 import traceback
 import unicodedata
@@ -316,11 +317,23 @@ def diagnostic_cles_api():
     )
     return _masquer(rapport)
 
-DOSSIER_VIDEOS = "/tmp/agence_videos"
+for _k_ff in ("FFMPEG_ACCEL", "FFMPEG_PRESET", "FFMPEG_THREADS"):
+    _v_ff = secret(_k_ff, "").strip()
+    if _v_ff and not os.environ.get(_k_ff):
+        os.environ[_k_ff] = _v_ff
+
+_v_dir_vid = secret("AGENCE_DOSSIER_VIDEOS", "").strip()
+_v_dir_fic = secret("AGENCE_DOSSIER_FICHIERS", "").strip()
+if _v_dir_vid:
+    os.environ.setdefault("AGENCE_DOSSIER_VIDEOS", _v_dir_vid)
+if _v_dir_fic:
+    os.environ.setdefault("AGENCE_DOSSIER_FICHIERS", _v_dir_fic)
+
+DOSSIER_VIDEOS = _v_dir_vid or ma.DOSSIER_VIDEOS_DEFAUT
 os.makedirs(DOSSIER_VIDEOS, exist_ok=True)
-DOSSIER_FICHIERS = "/tmp/agence_fichiers"
+DOSSIER_FICHIERS = _v_dir_fic or ma.DOSSIER_FICHIERS_DEFAUT
 os.makedirs(DOSSIER_FICHIERS, exist_ok=True)
-DOSSIER_IMAGES = "/tmp/agence_images"
+DOSSIER_IMAGES = os.path.join(tempfile.gettempdir() if os.name == "nt" else "/tmp", "agence_images")
 os.makedirs(DOSSIER_IMAGES, exist_ok=True)
 ma.init_db()
 
@@ -554,12 +567,36 @@ def fabriquer_video(texte, nom="video", duree_scene=3, voix=False):
     chemin = os.path.join(DOSSIER_VIDEOS, f"{nom_propre}_{uuid.uuid4().hex[:6]}.mp4")
     if audios:
         final = final.with_audio(CompositeAudioClip(audios))
-    final.write_videofile(
-        chemin, fps=24, codec="libx264", audio=bool(audios), audio_codec="aac", logger=None
-    )
+    _ecrire_video_moviepy(final, chemin, fps=24, audio=bool(audios))
     for a in audios:
         a.close()
     return chemin
+
+
+def _ecrire_video_moviepy(clip_final, chemin, fps=24, audio=True):
+    """Exporte un clip MoviePy avec l'encodeur optimal (QuickSync `h264_qsv` / NVENC / `libx264` multi-cœur
+    + preset `ultrafast` en Mode rapide), avec repli automatique sûr sur `libx264` CPU si le GPU échoue."""
+    rapide = est_mode_rapide()
+    codec, _ = ma.detecter_encodeur_video()
+    preset = ma._ffmpeg_preset_actif(rapide=rapide)
+    th = ma._ffmpeg_threads_actifs() or max(1, os.cpu_count() or 2)
+    kw_base = {"fps": fps, "audio": bool(audio), "audio_codec": "aac", "logger": None}
+    if codec == "libx264":
+        clip_final.write_videofile(
+            chemin, codec="libx264", preset=preset, threads=th,
+            ffmpeg_params=["-pix_fmt", "yuv420p", "-movflags", "+faststart"], **kw_base,
+        )
+        return
+    try:
+        ff_extra = ["-pix_fmt", "nv12" if codec == "h264_qsv" else "yuv420p", "-movflags", "+faststart"]
+        if codec == "h264_qsv":
+            ff_extra = ["-preset", "veryfast", "-global_quality", "24"] + ff_extra
+        clip_final.write_videofile(chemin, codec=codec, threads=th, ffmpeg_params=ff_extra, **kw_base)
+    except Exception:
+        clip_final.write_videofile(
+            chemin, codec="libx264", preset=preset, threads=th,
+            ffmpeg_params=["-pix_fmt", "yuv420p", "-movflags", "+faststart"], **kw_base,
+        )
 
 
 # =====================================================
@@ -1322,9 +1359,7 @@ def fabriquer_video_livre(titre, auteur, texte, couleur="#5b2a1f", voix=True, pa
     if audios:
         final = final.with_audio(CompositeAudioClip(audios))
     chemin = os.path.join(DOSSIER_VIDEOS, f"livre_{_nom_fichier(titre, 'livre')}.mp4")
-    final.write_videofile(
-        chemin, fps=24, codec="libx264", audio_codec="aac", logger=None
-    )
+    _ecrire_video_moviepy(final, chemin, fps=24, audio=bool(audios))
     for a in audios:
         a.close()
     return chemin, avert
@@ -7320,8 +7355,15 @@ def run_telegram_bot():
         pause = min(pause * 2, 60)
 
 
+def _bot_telegram_desactive():
+    return secret("DESACTIVER_BOT_TELEGRAM", "non").strip().lower() in ("oui", "yes", "true", "1", "on")
+
+
 def demarrer_bot():
     """Appelé à chaque affichage du site : relance le bot s'il n'est pas vivant."""
+    if _bot_telegram_desactive():
+        ETAT_BOT["statut"] = "désactivé localement (DESACTIVER_BOT_TELEGRAM=oui — zéro conflit 409)"
+        return
     if not TELEGRAM_TOKEN:
         ETAT_BOT["statut"] = "TELEGRAM_BOT_TOKEN absent des secrets"
         return
@@ -8145,6 +8187,12 @@ with t_conn:
             st.success("Toutes les pauses du pool ont été remises à zéro.")
     if st.session_state.get("diag_pool_api"):
         st.text(st.session_state["diag_pool_api"])
+
+    st.subheader("🖥️ Moteur vidéo & matériel (CPU / RAM / QuickSync)")
+    st.text(ma.diagnostic_materiel_video(rapide=est_mode_rapide()))
+    if st.button("🔄 Re-détecter l'encodeur vidéo FFmpeg", key="btn_redetect_ffmpeg"):
+        ma.reinitialiser_cache_encodeur_video()
+        st.rerun()
 
     st.subheader("📡 Telegram")
     st.write(f"Statut du bot : **{ETAT_BOT['statut']}**")
