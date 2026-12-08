@@ -6612,6 +6612,7 @@ async def aide_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Tu peux juste me parler librement sans commande !",
         "",
         "Petits raccourcis utiles :",
+        "• /travaux — médias locaux du Monteur ; /voir IDENTIFIANT pour recevoir ; /dernier pour le plus récent",
         "• /fichier (ou /envoyer) — répondre à une photo, vidéo ou un document ; ajouter une consigne pour les agents",
         "• /reset (ou /nouveau) — repartir sur une conversation neuve",
         "• /voix — régler les réponses vocales (/voix vocal, /voix toujours, /voix non)",
@@ -7102,6 +7103,52 @@ async def handle_video_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _traiter_entree_telegram(update, context, _enrichir_avec_reponse(msg, texte), entree_vocale=True)
 
 
+async def travaux_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Liste et livre les médias locaux sans LLM ni chemin fourni par l'utilisateur."""
+    if not await verifier(update):
+        return
+    if not est_chat_proprietaire(update.effective_chat.id):
+        return
+    from travaux_video import lister_travaux
+    msg = update.effective_message
+    travaux = await asyncio.to_thread(lister_travaux, [DOSSIER_VIDEOS, DOSSIER_IMAGES])
+    args = getattr(context, "args", None) or []
+    commande = (getattr(msg, "text", "") or "").split(" ", 1)[0].split("@")[0].lower()
+    cible = args[0].lower() if args else ("dernier" if commande == "/dernier" else "")
+    if not travaux:
+        await msg.reply_text("Aucun média disponible sur le serveur du bot. Les fichiers du PC ne sont pas encore synchronisés. "
+                             "Le stockage local du Cloud peut aussi être effacé lors d'un redémarrage.")
+        return
+    if not cible:
+        lignes = ["🎬 Médias locaux disponibles (30 plus récents maximum) :"]
+        for t in travaux:
+            nom = t['nom'].replace("\n", " ").replace("\r", " ")[:85]
+            lignes.append(f"{t['id']} — {nom} ({t['taille'] / 1_000_000:.1f} Mo)")
+        lignes.append("\n/voir IDENTIFIANT : recevoir le fichier\n/dernier : recevoir le média le plus récent\n"
+                      "Liste locale uniquement ; aucun appel IA. Peut inclure des fichiers intermédiaires.")
+        await _envoyer_long_telegram(msg, "\n".join(lignes))
+        return
+    selection = travaux[0] if cible in ("dernier", "derniere") else next((t for t in travaux if t['id'] == cible), None)
+    if selection is None:
+        await msg.reply_text("Identifiant inconnu. Utilise /travaux pour actualiser la liste.")
+        return
+    if selection['taille'] > 49_000_000:
+        await msg.reply_text("Ce fichier dépasse la limite d'envoi fixée à 49 Mo. Il faut le compresser ou configurer un stockage en ligne.")
+        return
+    try:
+        with open(selection['chemin'], "rb") as fichier:
+            legende = selection['nom'][:900]
+            if selection['extension'] == ".mp4":
+                await msg.reply_video(video=fichier, caption=legende, read_timeout=120, write_timeout=120)
+            else:
+                # En document pour conserver la qualité des images et accepter les autres formats.
+                await msg.reply_document(document=fichier, filename=selection['nom'], caption=legende,
+                                         read_timeout=120, write_timeout=120)
+    except Exception:
+        await msg.reply_text("Envoi impossible : le fichier peut avoir disparu ou Telegram peut refuser son format. "
+                             "Réessaie /travaux ; aucun nouveau rendu n'a été lancé.")
+
+
 async def fichier_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Réception explicite des pièces jointes du propriétaire, sans IA par défaut."""
     if not await verifier(update):
@@ -7374,6 +7421,7 @@ def construire_application():
     for nom, fonction in (
         ("start", start), ("aide", aide_cmd), ("help", aide_cmd),
         ("fichier", fichier_cmd), ("envoyer", fichier_cmd),
+        ("travaux", travaux_cmd), ("voir", travaux_cmd), ("dernier", travaux_cmd),
         ("reset", reset_cmd), ("nouveau", reset_cmd), ("oublier", reset_cmd),
         ("voix", voix_cmd), ("id", id_cmd),
         ("valider", valider), ("refuser", refuser),
