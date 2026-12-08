@@ -653,6 +653,35 @@ def est_erreur_credit(err) -> bool:
     )
 
 
+def est_erreur_indisponible(err) -> bool:
+    """Détecte une surcharge / indisponibilité temporaire serveur (`502`, `503 UNAVAILABLE`, `504`, `529`, `overloaded`)."""
+    txt = str(err or "").lower()
+    if not txt:
+        return False
+    if re.search(r"\b(?:502|503|504|529)\b", txt):
+        return True
+    return any(
+        m in txt
+        for m in (
+            "service unavailable",
+            "serviceunavailable",
+            "temporarily unavailable",
+            "status: unavailable",
+            '"unavailable"',
+            "'unavailable'",
+            "is overloaded",
+            "model overloaded",
+            "overloaded_error",
+            "high demand",
+            "bad gateway",
+            "gateway timeout",
+            "server is busy",
+            "capacity exceeded",
+            "upstream connect error",
+        )
+    )
+
+
 def est_erreur_modele_introuvable(err) -> bool:
     """Détecte un modèle retiré, décommissionné ou introuvable (`404`, `decommissioned`, `not found`)."""
     txt = str(err or "").lower()
@@ -1047,6 +1076,8 @@ class PoolClesAPI:
             self.marquer_pause(sid, 600.0, "402 crédit épuisé", toute_cle_id=cle_id)
         elif est_erreur_modele_introuvable(err):
             self.marquer_pause(sid, 600.0, "404 modèle introuvable")
+        elif est_erreur_indisponible(err):
+            self.marquer_pause(sid, 30.0, "503 serveur surchargé")
         elif est_erreur_quota(err):
             delai = extraire_delai_retry(err, max_sec=12.0)
             if est_erreur_quota_jour(err):
@@ -1210,6 +1241,10 @@ def tester_toutes_cles_api(
                 if slot_id:
                     POOL_CLES.marquer_pause(slot_id, 45.0, "429 saturée")
                 resultats.append({"service": nom, "cle": apercu, "ok": False, "code": code, "ms": ms, "detail": "Saturée temporairement (HTTP 429)"})
+            elif code in (502, 503, 504, 529):
+                if slot_id:
+                    POOL_CLES.marquer_pause(slot_id, 30.0, f"{code} surchargé")
+                resultats.append({"service": nom, "cle": apercu, "ok": False, "code": code, "ms": ms, "detail": f"Serveur surchargé temporairement (HTTP {code})"})
             else:
                 resultats.append({"service": nom, "cle": apercu, "ok": False, "code": code, "ms": ms, "detail": f"HTTP {code} ({ms} ms)"})
         except Exception as e:
