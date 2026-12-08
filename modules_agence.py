@@ -23,6 +23,7 @@ import html as html_lib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import smtplib
@@ -78,8 +79,9 @@ except Exception:
         return deco
 
 
-DOSSIER_FICHIERS_DEFAUT = "/tmp/agence_fichiers"
-DOSSIER_VIDEOS_DEFAUT = "/tmp/agence_videos"
+_BASE_TMP_DEFAUT = tempfile.gettempdir() if os.name == "nt" else "/tmp"
+DOSSIER_FICHIERS_DEFAUT = os.environ.get("AGENCE_DOSSIER_FICHIERS", "").strip() or os.path.join(_BASE_TMP_DEFAUT, "agence_fichiers")
+DOSSIER_VIDEOS_DEFAUT = os.environ.get("AGENCE_DOSSIER_VIDEOS", "").strip() or os.path.join(_BASE_TMP_DEFAUT, "agence_videos")
 os.makedirs(DOSSIER_FICHIERS_DEFAUT, exist_ok=True)
 os.makedirs(DOSSIER_VIDEOS_DEFAUT, exist_ok=True)
 
@@ -2179,6 +2181,203 @@ def _run_cmd(cmd: list[str], timeout: int = 300) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
 
 
+_ENCODEUR_VIDEO_LOCK = threading.Lock()
+_ENCODEUR_VIDEO_CACHE: dict[str, tuple[str, str]] = {}
+_PRESETS_X264_VALIDES = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow")
+_CANDIDATS_HW_FFMPEG: tuple[tuple[str, str, str], ...] = (
+    ("qsv", "h264_qsv", "Intel QuickSync (iGPU)"),
+    ("nvenc", "h264_nvenc", "NVIDIA NVENC (GPU)"),
+    ("amf", "h264_amf", "AMD AMF (GPU)"),
+    ("videotoolbox", "h264_videotoolbox", "Apple VideoToolbox"),
+)
+
+
+def reinitialiser_cache_encodeur_video() -> None:
+    with _ENCODEUR_VIDEO_LOCK:
+        _ENCODEUR_VIDEO_CACHE.clear()
+
+
+def _ffmpeg_preset_actif(rapide: bool = False) -> str:
+    brut = str(os.environ.get("FFMPEG_PRESET", "") or "").strip().lower()
+    if brut in _PRESETS_X264_VALIDES:
+        return brut
+    return "ultrafast" if rapide else "veryfast"
+
+
+def _ffmpeg_threads_actifs() -> int:
+    brut = str(os.environ.get("FFMPEG_THREADS", "0") or "0").strip()
+    try:
+        v = int(brut)
+    except Exception:
+        v = 0
+    return max(0, min(v, 32))
+
+
+def _tester_encodeur_ffmpeg(codec: str, run_fn=None) -> bool:
+    """Sonde réelle (1 image noire 128x128 vers null) pour confirmer que le pilote GPU/QuickSync
+    fonctionne réellement (pas seulement listé dans `ffmpeg -encoders`)."""
+    runner = run_fn or _run_cmd
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.05",
+        "-frames:v", "1", "-pix_fmt", "yuv420p" if codec != "h264_qsv" else "nv12",
+        "-c:v", codec, "-f", "null", "-",
+    ]
+    try:
+        r = runner(cmd, timeout=6)
+        return int(getattr(r, "returncode", 1)) == 0
+    except Exception:
+        return False
+
+
+def detecter_encodeur_video(mode_force: str | None = None, run_fn=None) -> tuple[str, str]:
+    """Détecte le meilleur encodeur H.264 disponible (ex. Intel QuickSync `h264_qsv` sur Core i7)
+    avec repli sûr vers `libx264` CPU multi-cœur. Résultat mis en cache par mode."""
+    mode = str(mode_force if mode_force is not None else os.environ.get("FFMPEG_ACCEL", "auto")).strip().lower() or "auto"
+    if mode in ("cpu", "x264", "libx264", "non", "off", "false", "0"):
+        return ("libx264", "CPU libx264 (multi-cœur)")
+    if run_fn is None:
+        with _ENCODEUR_VIDEO_LOCK:
+            if mode in _ENCODEUR_VIDEO_CACHE:
+                return _ENCODEUR_VIDEO_CACHE[mode]
+    if not shutil.which("ffmpeg") and run_fn is None:
+        return ("libx264", "CPU libx264 (ffmpeg absent)")
+
+    runner = run_fn or _run_cmd
+    encodeurs_txt = ""
+    try:
+        r_enc = runner(["ffmpeg", "-hide_banner", "-encoders"], timeout=6)
+        if int(getattr(r_enc, "returncode", 1)) == 0:
+            encodeurs_txt = str(getattr(r_enc, "stdout", "") or "")
+    except Exception:
+        encodeurs_txt = ""
+
+    a_tester = [c for c in _CANDIDATS_HW_FFMPEG if mode in ("auto", "oui", "hw") or mode in (c[0], c[1])]
+    choisi = ("libx264", "CPU libx264 (multi-cœur)")
+    for _, codec, libelle in a_tester:
+        if encodeurs_txt and codec not in encodeurs_txt:
+            continue
+        if _tester_encodeur_ffmpeg(codec, run_fn=runner):
+            choisi = (codec, libelle)
+            break
+
+    if run_fn is None:
+        with _ENCODEUR_VIDEO_LOCK:
+            _ENCODEUR_VIDEO_CACHE[mode] = choisi
+    return choisi
+
+
+def args_encodeur_ffmpeg(codec: str | None = None, preset: str | None = None, threads: int | None = None, rapide: bool = False) -> list[str]:
+    """Construit les options vidéo FFmpeg optimisées (`-c:v`, `-preset`, `-threads`, `-pix_fmt`)."""
+    c = codec or detecter_encodeur_video()[0]
+    p = preset if preset in _PRESETS_X264_VALIDES else _ffmpeg_preset_actif(rapide=rapide)
+    th = _ffmpeg_threads_actifs() if threads is None else max(0, min(int(threads), 32))
+    args = ["-c:v", c]
+    if c == "libx264":
+        args += ["-preset", p, "-threads", str(th), "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    elif c == "h264_qsv":
+        # Intel QuickSync (y compris Core i7 4e gén Haswell)
+        qsv_preset = "veryfast" if p in ("ultrafast", "superfast", "veryfast") else "faster"
+        args += ["-preset", qsv_preset, "-global_quality", "24", "-pix_fmt", "nv12", "-movflags", "+faststart"]
+    elif c == "h264_nvenc":
+        args += ["-preset", "p1" if p in ("ultrafast", "superfast") else "p3", "-cq", "24", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    elif c == "h264_amf":
+        args += ["-quality", "speed", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    elif c == "h264_videotoolbox":
+        args += ["-b:v", "4M", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    else:
+        args += ["-threads", str(th), "-pix_fmt", "yuv420p"]
+    return args
+
+
+def executer_ffmpeg_video(
+    cmd_avant_codec: list[str],
+    cmd_apres_codec: list[str],
+    sortie: str,
+    timeout: int = 600,
+    rapide: bool = False,
+    run_fn=None,
+) -> subprocess.CompletedProcess:
+    """Lance FFmpeg avec l'encodeur optimal (QuickSync/NVENC/libx264) et bascule automatiquement
+    sur `libx264` CPU (`ultrafast`/`veryfast`) si l'encodeur matériel échoue sur ce fichier."""
+    runner = run_fn or _run_cmd
+    codec, _ = detecter_encodeur_video(run_fn=run_fn)
+    cmd = list(cmd_avant_codec) + args_encodeur_ffmpeg(codec=codec, rapide=rapide) + list(cmd_apres_codec) + [sortie]
+    res = runner(cmd, timeout=timeout)
+    if res.returncode == 0 and (run_fn is not None or os.path.isfile(sortie)):
+        return res
+    if codec != "libx264":
+        cmd_cpu = list(cmd_avant_codec) + args_encodeur_ffmpeg(codec="libx264", rapide=rapide) + list(cmd_apres_codec) + [sortie]
+        return runner(cmd_cpu, timeout=timeout)
+    return res
+
+
+def _memoire_ram_go() -> tuple[float | None, float | None]:
+    """Retourne `(total_go, dispo_go)` sans dépendance externe (Windows + Linux)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MEM(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st_m = _MEM()
+            st_m.dwLength = ctypes.sizeof(_MEM)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st_m)):
+                div = 1024.0 ** 3
+                return (round(st_m.ullTotalPhys / div, 1), round(st_m.ullAvailPhys / div, 1))
+        elif os.path.isfile("/proc/meminfo"):
+            info: dict[str, int] = {}
+            with open("/proc/meminfo", encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    p = ln.split(":")
+                    if len(p) == 2:
+                        num = p[1].strip().split()[0]
+                        if num.isdigit():
+                            info[p[0].strip()] = int(num)
+            tot = info.get("MemTotal")
+            avail = info.get("MemAvailable") or info.get("MemFree")
+            if tot:
+                div = 1024.0 ** 2
+                return (round(tot / div, 1), round((avail or 0) / div, 1))
+    except Exception:
+        pass
+    return (None, None)
+
+
+def diagnostic_materiel_video(rapide: bool = False) -> str:
+    """Résumé matériel CPU / RAM / FFmpeg / accélération QuickSync pour le montage vidéo."""
+    sys_nom = f"{platform.system()} {platform.release()} ({platform.machine()})"
+    coeurs = os.cpu_count() or 1
+    ram_tot, ram_dispo = _memoire_ram_go()
+    ram_txt = f"{ram_dispo:.1f} Go libres / {ram_tot:.1f} Go" if (ram_tot is not None and ram_dispo is not None) else "non lue"
+    outils = outils_video_disponibles()
+    codec, lib = detecter_encodeur_video()
+    preset = _ffmpeg_preset_actif(rapide=rapide)
+    th = _ffmpeg_threads_actifs()
+    th_txt = "auto (tous les cœurs)" if th == 0 else str(th)
+    lignes = [
+        f"🖥️ Machine : {sys_nom} · {coeurs} thread(s) CPU · RAM : {ram_txt}",
+        f"🎬 Encodeur vidéo actif : `{codec}` ({lib}) · preset=`{preset}` · threads={th_txt}",
+        "🛠️ Outils : "
+        + " · ".join(f"{'✅' if ok else '⚪'} {nom}" for nom, ok in outils.items()),
+        f"📁 Dossier vidéos : {DOSSIER_VIDEOS_DEFAUT}",
+    ]
+    if ram_tot is not None and ram_tot <= 1.5:
+        lignes.append("💡 RAM faible détectée (ex. Streamlit Cloud ~1 Go) : préfère des vidéos courtes ou lance `lancer_local.bat` sur ton PC.")
+    return "\n".join(lignes)
+
+
 def analyser_video_ffprobe(chemin_video: str) -> str:
     if not os.path.isfile(chemin_video):
         return f"Vidéo introuvable : {chemin_video}"
@@ -2332,9 +2531,10 @@ def couper_silences_video(
         filtres.append(f"[0:a]atrim=start={deb:.3f}:end={fin:.3f},asetpts=PTS-STARTPTS[a{idx}]")
         concat_inputs.append(f"[v{idx}][a{idx}]")
     fc = ";".join(filtres) + f";{''.join(concat_inputs)}concat=n={len(segments)}:v=1:a=1[outv][outa]"
-    enc = _run_cmd(
-        ["ffmpeg", "-y", "-i", chemin_video, "-filter_complex", fc, "-map", "[outv]", "-map", "[outa]",
-         "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", sortie],
+    enc = executer_ffmpeg_video(
+        ["ffmpeg", "-y", "-i", chemin_video, "-filter_complex", fc, "-map", "[outv]", "-map", "[outa]"],
+        ["-c:a", "aac"],
+        sortie,
         timeout=600,
     )
     if enc.returncode != 0 or not os.path.isfile(sortie):
@@ -2357,9 +2557,10 @@ def ajouter_sous_titres_video(
     sortie = os.path.join(dossier_sortie, f"{base}_sub_{uuid.uuid4().hex[:6]}.mp4")
     srt_esc = chemin_srt.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
     style = "FontName=DejaVu Sans,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2"
-    res = _run_cmd(
-        ["ffmpeg", "-y", "-i", chemin_video, "-vf", f"subtitles='{srt_esc}':force_style='{style}'",
-         "-c:v", "libx264", "-preset", "veryfast", "-c:a", "copy", sortie],
+    res = executer_ffmpeg_video(
+        ["ffmpeg", "-y", "-i", chemin_video, "-vf", f"subtitles='{srt_esc}':force_style='{style}'"],
+        ["-c:a", "copy"],
+        sortie,
         timeout=600,
     )
     if res.returncode != 0 or not os.path.isfile(sortie):
@@ -2383,8 +2584,10 @@ def recadrer_video_format(
     base = _slug(os.path.splitext(os.path.basename(chemin_video))[0], "video")
     sortie = os.path.join(dossier_sortie, f"{base}_{w}x{h}_{uuid.uuid4().hex[:6]}.mp4")
     vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1"
-    res = _run_cmd(
-        ["ffmpeg", "-y", "-i", chemin_video, "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", sortie],
+    res = executer_ffmpeg_video(
+        ["ffmpeg", "-y", "-i", chemin_video, "-vf", vf],
+        ["-c:a", "aac"],
+        sortie,
         timeout=600,
     )
     if res.returncode != 0 or not os.path.isfile(sortie):
@@ -2435,9 +2638,8 @@ def ajouter_logo_musique_video(
         vol = max(0.02, min(float(volume_musique or 0.18), 1.0))
         filtres.append(f"[{mus_idx}:a]volume={vol:.2f}[bg];[0:a][bg]amix=inputs=2:duration=first:dropout_transition=2[outa]")
         a_map = "[outa]"
-    cmd += ["-filter_complex", ";".join(filtres), "-map", v_map, "-map", a_map,
-            "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-shortest", sortie]
-    res = _run_cmd(cmd, timeout=600)
+    cmd += ["-filter_complex", ";".join(filtres), "-map", v_map, "-map", a_map]
+    res = executer_ffmpeg_video(cmd, ["-c:a", "aac", "-shortest"], sortie, timeout=600)
     if res.returncode != 0 or not os.path.isfile(sortie):
         raise RuntimeError(f"Échec ajout logo/musique : {res.stderr[-300:]}")
     return sortie
