@@ -31,6 +31,7 @@ import subprocess
 import tempfile
 import textwrap
 import threading
+import time
 import unicodedata
 import uuid
 import zipfile
@@ -271,19 +272,283 @@ def effacer_memoire_agents(db_path: str = FICHIER_DB_DEFAUT) -> int:
             return cur.rowcount or 0
 
 
+_ECO_LOCK = threading.Lock()
+_MEMOIRE_VEC_ECHEC = False
+_COOLDOWNS_LLM: dict[str, float] = {}
+_USAGE_ECO = {
+    "appels_llm": 0,
+    "appels_evites_cache": 0,
+    "chars_economises_cache": 0,
+    "chars_compacts": 0,
+    "bascules_secours": 0,
+    "appels_evites_cooldown": 0,
+}
+
+
+class CacheOutilsTTL:
+    """Cache mémoire thread-safe avec TTL pour éviter qu'un agent ne répète le même appel outil (web, GitHub, SEO)."""
+
+    def __init__(self, max_entrees: int = 256):
+        self._max = max(16, int(max_entrees))
+        self._lock = threading.Lock()
+        self._data: dict[str, tuple[float, str]] = {}
+
+    def get(self, cle: str) -> str | None:
+        maintenant = time.monotonic()
+        with self._lock:
+            item = self._data.get(cle)
+            if not item:
+                return None
+            exp, val = item
+            if exp < maintenant:
+                self._data.pop(cle, None)
+                return None
+        with _ECO_LOCK:
+            _USAGE_ECO["appels_evites_cache"] += 1
+            _USAGE_ECO["chars_economises_cache"] += len(val)
+        return val
+
+    def set(self, cle: str, valeur: str, ttl: float = 300.0) -> str:
+        val = str(valeur or "")
+        if not val or ttl <= 0:
+            return val
+        exp = time.monotonic() + float(ttl)
+        with self._lock:
+            if len(self._data) >= self._max and cle not in self._data:
+                plus_ancien = min(self._data.items(), key=lambda kv: kv[1][0])[0]
+                self._data.pop(plus_ancien, None)
+            self._data[cle] = (exp, val)
+        return val
+
+    def obtenir_ou_calculer(self, cle: str, fn, ttl: float = 300.0, cacher_si=None) -> str:
+        existant = self.get(cle)
+        if existant is not None:
+            return existant
+        res = str(fn() or "")
+        doit_cacher = cacher_si(res) if callable(cacher_si) else bool(
+            res and not res.startswith(("Erreur", "Recherche impossible", "Lecture impossible"))
+        )
+        if doit_cacher:
+            self.set(cle, res, ttl=ttl)
+        return res
+
+    def invalider_prefixe(self, prefixe: str) -> int:
+        with self._lock:
+            cles = [k for k in self._data if k.startswith(prefixe)]
+            for k in cles:
+                self._data.pop(k, None)
+            return len(cles)
+
+    def vider(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+
+CACHE_OUTILS = CacheOutilsTTL(max_entrees=256)
+
+
+def compacter_sortie_outil(texte: str, max_chars: int = 3200, note_suite: str = "") -> str:
+    """Compacte les espaces/lignes vides superflus et borne la taille pour ne jamais saturer le TPM gratuit."""
+    brut = str(texte or "")
+    if not brut:
+        return ""
+    propre = re.sub(r"[ \t]+\n", "\n", brut)
+    propre = re.sub(r"\n{3,}", "\n\n", propre).strip()
+    limite = max(200, int(max_chars or 3200))
+    if len(propre) > limite:
+        coupe = propre[:limite].rstrip()
+        pos_nl = coupe.rfind("\n")
+        if pos_nl > int(limite * 0.65):
+            coupe = coupe[:pos_nl].rstrip()
+        suffixe = f"\n… [sortie compactée : {len(propre) - len(coupe)} car. omis{f' — {note_suite}' if note_suite else ''}]"
+        propre = coupe + suffixe
+    gain = len(brut) - len(propre)
+    if gain > 0:
+        with _ECO_LOCK:
+            _USAGE_ECO["chars_compacts"] += gain
+    return propre
+
+
+def est_erreur_quota(err) -> bool:
+    """Détecte une saturation / rate-limit API (`HTTP 429`, TPM, TPD, RPM, RPD, RESOURCE_EXHAUSTED)."""
+    txt = str(err or "").lower()
+    if not txt:
+        return False
+    return any(
+        m in txt
+        for m in (
+            "429",
+            "rate_limit",
+            "rate limit",
+            "too many requests",
+            "ratelimiterror",
+            "quota",
+            "tokens per minute",
+            "tokens per day",
+            "requests per minute",
+            "requests per day",
+            "resource_exhausted",
+            "limit reached",
+        )
+    )
+
+
+def est_erreur_quota_jour(err) -> bool:
+    """Détecte un quota journalier épuisé (TPD / RPD) : inutile de réessayer ce modèle tout de suite."""
+    txt = str(err or "").lower()
+    return any(
+        m in txt
+        for m in (
+            "tokens per day",
+            "requests per day",
+            "tpd",
+            "rpd",
+            "daily limit",
+            "per day",
+            "try again in 1h",
+            "try again in 2h",
+            "try again in 3h",
+        )
+    )
+
+
+def est_erreur_taille_contexte(err) -> bool:
+    """Détecte un prompt / historique trop volumineux (`HTTP 413`, `context_length_exceeded`, TPM requête)."""
+    txt = str(err or "").lower()
+    if not txt:
+        return False
+    return any(
+        m in txt
+        for m in (
+            "413",
+            "request too large",
+            "payload too large",
+            "context_length_exceeded",
+            "context length",
+            "maximum context",
+            "too many tokens",
+            "reduce the length",
+            "exceeds the context",
+            "prompt is too long",
+        )
+    )
+
+
+def extraire_delai_retry(err, max_sec: float = 12.0) -> float:
+    """Extrait un court délai d'attente (secondes) depuis un message `429` (`try again in 6.2s`).
+    Retourne 0.0 si l'attente est en heures/minutes longues (quota épuisé → basculer de modèle)."""
+    txt = str(err or "").lower()
+    if not txt or est_erreur_quota_jour(txt):
+        return 0.0
+    if re.search(r"try again in\s+\d+\s*h", txt):
+        return 0.0
+    m_min = re.search(r"try again in\s+(\d+)\s*m(?:in)?(?!s)(?:\s*(\d+(?:\.\d+)?)\s*s)?\b", txt)
+    if m_min:
+        total = int(m_min.group(1)) * 60 + float(m_min.group(2) or 0)
+        return total if total <= max_sec else 0.0
+    m_sec = re.search(r"(?:try again in\s+|retry(?:\s+after|[- ]after)?[:\s]+)(\d+(?:\.\d+)?)\s*(ms|s)?", txt)
+    if m_sec:
+        val = float(m_sec.group(1))
+        if m_sec.group(2) == "ms":
+            val /= 1000.0
+        if 0 < val <= max_sec:
+            return round(val, 2)
+    return 0.0
+
+
+def marquer_fournisseur_sature(cle_modele: str, secondes: float = 45.0) -> None:
+    """Place temporairement un modèle/fournisseur en pause (cooldown) pour éviter de gaspiller des requêtes vouées à l'échec."""
+    cle = str(cle_modele or "").strip().lower()
+    if not cle or secondes <= 0:
+        return
+    exp = time.monotonic() + min(float(secondes), 900.0)
+    with _ECO_LOCK:
+        prev = _COOLDOWNS_LLM.get(cle, 0.0)
+        if exp > prev:
+            _COOLDOWNS_LLM[cle] = exp
+
+
+def fournisseur_est_sature(cle_modele: str, compter: bool = False) -> bool:
+    cle = str(cle_modele or "").strip().lower()
+    if not cle:
+        return False
+    maintenant = time.monotonic()
+    with _ECO_LOCK:
+        exp = _COOLDOWNS_LLM.get(cle, 0.0)
+        if exp > maintenant:
+            if compter:
+                _USAGE_ECO["appels_evites_cooldown"] += 1
+            return True
+        if cle in _COOLDOWNS_LLM:
+            _COOLDOWNS_LLM.pop(cle, None)
+    return False
+
+
+def enregistrer_usage_llm(bascule: bool = False) -> None:
+    with _ECO_LOCK:
+        if bascule:
+            _USAGE_ECO["bascules_secours"] += 1
+        else:
+            _USAGE_ECO["appels_llm"] += 1
+
+
+def stats_economie_tokens() -> str:
+    """Résumé court des requêtes et tokens économisés durant la session courante."""
+    maintenant = time.monotonic()
+    with _ECO_LOCK:
+        u = dict(_USAGE_ECO)
+        pauses = [f"{k} ({int(exp - maintenant)}s)" for k, exp in _COOLDOWNS_LLM.items() if exp > maintenant]
+    tokens_cache = u["chars_economises_cache"] // 4
+    tokens_comp = u["chars_compacts"] // 4
+    ligne = (
+        f"⚡ Économie IA (session) : {u['appels_llm']} appel(s) · "
+        f"{u['appels_evites_cache']} appel(s) outil évité(s) par cache · "
+        f"{u['appels_evites_cooldown']} appel(s) évité(s) par cooldown · "
+        f"~{tokens_cache + tokens_comp} tokens économisés · "
+        f"{u['bascules_secours']} bascule(s) secours."
+    )
+    if pauses:
+        ligne += f"\n   Modèles en pause (429) : {', '.join(pauses)}"
+    return ligne
+
+
+def reinitialiser_economie_tokens() -> None:
+    """Vide le cache outils, les cooldowns et les compteurs (utile pour tests ou reset manuel)."""
+    global _MEMOIRE_VEC_ECHEC
+    CACHE_OUTILS.vider()
+    with _ECO_LOCK:
+        _MEMOIRE_VEC_ECHEC = False
+        _COOLDOWNS_LLM.clear()
+        for k in _USAGE_ECO:
+            _USAGE_ECO[k] = 0
+
+
 def options_memoire_crew(secret_fn, dossier_storage: str = "") -> dict:
-    """Prépare `memory=True` (+ embedder adapté) pour CrewAI sans exiger OpenAI si Gemini/Ollama est présent."""
+    """Prépare `memory=True` (+ embedder adapté) pour CrewAI sans jamais gaspiller un double kickoff inutile :
+    - Si `CREWAI_MEMORY=non` → `memory=False` (mémoire SQLite persistante reste active).
+    - Si aucun embedder (OpenAI, Gemini, Ollama) n'est configuré (mode Groq seul) → `memory=False` sauf si `CREWAI_MEMORY=force`,
+      afin d'éviter un crash Chroma/OpenAI qui ferait ré-exécuter toute la mission deux fois.
+    - Si l'embedder a déjà échoué dans cette session → passe directement en SQLite sûr."""
     active = str(secret_fn("CREWAI_MEMORY", "oui") or "oui").strip().lower()
     if active in ("non", "false", "0", "off", "no"):
         return {"memory": False}
-    storage = str(secret_fn("CREWAI_STORAGE_DIR", "") or dossier_storage or os.path.join(DOSSIER_FICHIERS_DEFAUT, "crewai_memory")).strip()
-    os.makedirs(storage, exist_ok=True)
-    os.environ["CREWAI_STORAGE_DIR"] = storage
+    forcer = active in ("force", "forcer", "strict")
+    with _ECO_LOCK:
+        deja_hs = _MEMOIRE_VEC_ECHEC
+    if deja_hs and not forcer:
+        return {"memory": False}
 
     openai_key = str(secret_fn("OPENAI_API_KEY", "") or os.environ.get("OPENAI_API_KEY", "")).strip()
     gemini_key = str(secret_fn("GEMINI_API_KEY", "") or os.environ.get("GEMINI_API_KEY", "")).strip()
     ollama_url = str(secret_fn("OLLAMA_BASE_URL", "") or os.environ.get("OLLAMA_BASE_URL", "")).strip()
     modele_emb = str(secret_fn("MODEL_EMBEDDER", "") or "").strip()
+
+    if not (openai_key or gemini_key or ollama_url) and not forcer:
+        return {"memory": False}
+
+    storage = str(secret_fn("CREWAI_STORAGE_DIR", "") or dossier_storage or os.path.join(DOSSIER_FICHIERS_DEFAUT, "crewai_memory")).strip()
+    os.makedirs(storage, exist_ok=True)
+    os.environ["CREWAI_STORAGE_DIR"] = storage
 
     opts: dict = {"memory": True}
     if openai_key:
@@ -341,12 +606,15 @@ def executer_crew_avec_memoire(
     opts_mem = {"memory": False} if forcer_sans_memoire else options_memoire_crew(secret_fn)
     try:
         crew = fabrique_crew(opts_mem)
+        enregistrer_usage_llm()
         sortie = str(crew.kickoff())
     except Exception as e:
         msg = str(e).lower()
         est_err_memoire = (
             opts_mem.get("memory")
             and not est_erreur_tool_use(e)
+            and not est_erreur_quota(e)
+            and not est_erreur_taille_contexte(e)
             and any(
                 k in msg
                 for k in (
@@ -358,7 +626,10 @@ def executer_crew_avec_memoire(
         )
         if not est_err_memoire:
             raise
-        # Si l'embedder Gemini a une syntaxe différente ("google" vs "google-generativeai"), tente le repli SQLite sûr
+        # Mémorise l'indisponibilité vectorielle pour cette session (évite de double-exécuter les missions suivantes)
+        global _MEMOIRE_VEC_ECHEC
+        with _ECO_LOCK:
+            _MEMOIRE_VEC_ECHEC = True
         crew_fallback = fabrique_crew({"memory": False})
         sortie = str(crew_fallback.kickoff())
 
@@ -370,7 +641,7 @@ def executer_crew_avec_memoire(
     return sortie
 
 
-def creer_tache_avec_guardrail(task_cls, guardrail_fn=None, max_retries: int = 2, **kwargs):
+def creer_tache_avec_guardrail(task_cls, guardrail_fn=None, max_retries: int = 1, **kwargs):
     """Instancie une Task CrewAI avec guardrail (et reste compatible si la version CrewAI ne supporte pas le paramètre)."""
     if guardrail_fn is not None:
         try:
