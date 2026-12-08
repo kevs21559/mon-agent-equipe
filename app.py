@@ -90,6 +90,8 @@ def secret(nom, defaut=""):
 os.environ["GROQ_API_KEY"] = secret("GROQ_API_KEY")
 os.environ["GEMINI_API_KEY"] = secret("GEMINI_API_KEY")
 os.environ["OPENROUTER_API_KEY"] = secret("OPENROUTER_API_KEY")
+if secret("MISTRAL_API_KEY").strip():
+    os.environ["MISTRAL_API_KEY"] = secret("MISTRAL_API_KEY").strip()
 if secret("OPENAI_API_KEY").strip():
     os.environ["OPENAI_API_KEY"] = secret("OPENAI_API_KEY").strip()
 def _nettoyer_secret(valeur):
@@ -158,8 +160,96 @@ MODELES = {
     "groq": secret("MODEL_GROQ", "groq/llama-3.3-70b-versatile"),
     "gemini": secret("MODEL_GEMINI", "gemini/gemini-2.0-flash"),
     "openrouter": secret("MODEL_OPENROUTER", "openrouter/openrouter/free"),
+    "mistral": secret("MODEL_MISTRAL", "mistral/mistral-small-latest"),
+    "openai": secret("MODEL_OPENAI", "openai/gpt-4o-mini"),
     "ollama": secret("MODEL_OLLAMA", "ollama/llama3.1"),
 }
+
+
+def _secrets_mapping():
+    try:
+        return dict(st.secrets)
+    except Exception:
+        return {}
+
+
+def _cles_llm_pool():
+    """Récupère et fusionne toutes les clés LLM (simples, numérotées *_2/*_3 et listes *_API_KEYS)."""
+    mp = _secrets_mapping()
+    return {
+        f: ma.collecter_cles_api(f, secret_fn=secret, mapping_secrets=mp)
+        for f in ("groq", "gemini", "openrouter", "mistral", "openai")
+    }
+
+
+def _cles_tavily_pool():
+    return ma.collecter_cles_api("tavily", secret_fn=secret, mapping_secrets=_secrets_mapping())
+
+
+def _cles_serper_pool():
+    return ma.collecter_cles_api("serper", secret_fn=secret, mapping_secrets=_secrets_mapping())
+
+
+def _mode_rotation_llm():
+    m = secret("LLM_ROTATION", "equilibre").strip().lower()
+    return m if m in ("equilibre", "équilibre", "priorite", "priorité", "round_robin", "rr", "balance", "auto") else "equilibre"
+
+
+def _slots_llm_pool(inclure_eco=True, fournisseurs_filtres=None):
+    cles = _cles_llm_pool()
+    if fournisseurs_filtres is not None:
+        autorises = {x.strip().lower() for x in fournisseurs_filtres}
+        cles = {k: v for k, v in cles.items() if k in autorises}
+    eco_groq = secret("MODEL_GROQ_ECO", MODEL_GROQ_ECO_DEFAUT).strip() or MODEL_GROQ_ECO_DEFAUT
+    ollama_u = secret("OLLAMA_BASE_URL", "").strip()
+    if fournisseurs_filtres is not None and "ollama" not in {x.strip().lower() for x in fournisseurs_filtres}:
+        ollama_u = ""
+    return ma.POOL_CLES.construire_slots(
+        cles,
+        MODELES,
+        modele_groq_eco=eco_groq,
+        inclure_eco=inclure_eco,
+        ollama_url=ollama_u,
+    )
+
+
+def _nb_cles_llm_total():
+    cles = _cles_llm_pool()
+    return sum(len(v) for v in cles.values()) + (1 if secret("OLLAMA_BASE_URL", "").strip() else 0)
+
+
+def resume_pool_api():
+    eco_groq = secret("MODEL_GROQ_ECO", MODEL_GROQ_ECO_DEFAUT).strip() or MODEL_GROQ_ECO_DEFAUT
+    txt = ma.POOL_CLES.resume(
+        _cles_llm_pool(),
+        MODELES,
+        mode=_mode_rotation_llm(),
+        modele_groq_eco=eco_groq,
+        ollama_url=secret("OLLAMA_BASE_URL", "").strip(),
+    )
+    tv = _cles_tavily_pool()
+    if tv:
+        txt += f"\n🔎 Tavily fusionné : {len(tv)} clé(s) ({', '.join(ma.masquer_cle_courte(c) for c in tv)})"
+    return txt
+
+
+def diagnostic_cles_api():
+    """Teste toutes les clés API configurées avec 0 token LLM consommé."""
+    gh_tok = _chercher_secret_multi(_GITHUB_TOKEN_KEYS, ("github", "git"), _GITHUB_TOKEN_SUBKEYS)
+    rapport, _ = ma.tester_toutes_cles_api(
+        _cles_llm_pool(),
+        extras={
+            "ollama_url": secret("OLLAMA_BASE_URL", "").strip(),
+            "telegram_token": TELEGRAM_TOKEN,
+            "github_token": gh_tok or GITHUB_TOKEN,
+            "chariow_key": CHARIOW_API_KEY,
+            "google_ads_ok": ma.google_ads_est_configure(secret),
+        },
+        tavily_cles=_cles_tavily_pool(),
+        serper_cles=_cles_serper_pool(),
+        modeles=MODELES,
+    )
+    return _masquer(rapport)
 
 DOSSIER_VIDEOS = "/tmp/agence_videos"
 os.makedirs(DOSSIER_VIDEOS, exist_ok=True)
@@ -225,7 +315,7 @@ def _max_tokens_defaut():
     return max(0, min(v, 8192))
 
 
-def get_llm(fournisseur="groq", temp=0.2, modele_force=None, max_tokens=None):
+def get_llm(fournisseur="groq", temp=0.2, modele_force=None, max_tokens=None, api_key_force=None):
     modele = (modele_force or MODELES[fournisseur]).strip()
     plafond = _max_tokens_defaut() if max_tokens is None else max(0, int(max_tokens or 0))
     kw_opt = {"max_tokens": plafond} if plafond > 0 else {}
@@ -235,15 +325,23 @@ def get_llm(fournisseur="groq", temp=0.2, modele_force=None, max_tokens=None):
             return LLM(model=modele, temperature=temp, base_url=base_url, **kw_opt)
         except TypeError:
             return LLM(model=modele, temperature=temp, base_url=base_url)
-    cles = {
-        "groq": os.environ.get("GROQ_API_KEY"),
-        "gemini": os.environ.get("GEMINI_API_KEY"),
-        "openrouter": os.environ.get("OPENROUTER_API_KEY"),
-    }
+    cle = api_key_force
+    if not cle:
+        cles_env = {
+            "groq": os.environ.get("GROQ_API_KEY"),
+            "gemini": os.environ.get("GEMINI_API_KEY"),
+            "openrouter": os.environ.get("OPENROUTER_API_KEY"),
+            "mistral": os.environ.get("MISTRAL_API_KEY"),
+            "openai": os.environ.get("OPENAI_API_KEY"),
+        }
+        cle = cles_env.get(fournisseur)
+        if not cle:
+            pool_f = ma.collecter_cles_api(fournisseur, secret_fn=secret, mapping_secrets=_secrets_mapping())
+            cle = pool_f[0] if pool_f else None
     try:
-        return LLM(model=modele, temperature=temp, api_key=cles[fournisseur], **kw_opt)
+        return LLM(model=modele, temperature=temp, api_key=cle, **kw_opt)
     except TypeError:
-        return LLM(model=modele, temperature=temp, api_key=cles[fournisseur])
+        return LLM(model=modele, temperature=temp, api_key=cle)
 
 
 # =====================================================
@@ -1255,9 +1353,11 @@ FICHIER_PROSPECTS = os.path.join(DOSSIER_FICHIERS, "prospects.json")
 
 
 def _chercher(requete, n=8):
-    """Recherche web : Tavily (TAVILY_API_KEY, 1 000 crédits gratuits/mois), Serper (SERPER_API_KEY) ou DuckDuckGo (gratuit)."""
-    cle_tavily = secret("TAVILY_API_KEY").strip()
-    if cle_tavily:
+    """Recherche web : rotation multi-clés Tavily (TAVILY_API_KEY* / TAVILY_API_KEYS), Serper (SERPER_API_KEY*) ou DuckDuckGo (gratuit)."""
+    for idx_t, cle_tavily in enumerate(_cles_tavily_pool(), 1):
+        sid_t = f"tavily#{idx_t}:search"
+        if ma.POOL_CLES.est_en_pause(sid_t, compter=True):
+            continue
         try:
             r = requests.post(
                 "https://api.tavily.com/search",
@@ -1270,6 +1370,12 @@ def _chercher(requete, n=8):
                 },
                 timeout=20,
             )
+            if r.status_code in (401, 403):
+                ma.POOL_CLES.marquer_pause(sid_t, 600.0, f"{r.status_code} clé Tavily refusée")
+                continue
+            if r.status_code in (429, 432, 433):
+                ma.POOL_CLES.marquer_pause(sid_t, 300.0, f"{r.status_code} quota Tavily")
+                continue
             r.raise_for_status()
             items = r.json().get("results", [])[:n]
             if items:
@@ -1279,19 +1385,29 @@ def _chercher(requete, n=8):
                 ]
         except Exception:
             pass
-    cle = secret("SERPER_API_KEY").strip()
-    if cle:
-        r = requests.post(
-            "https://google.serper.dev/search",
-            headers={"X-API-KEY": cle, "Content-Type": "application/json"},
-            json={"q": requete, "num": n, "hl": "fr"},
-            timeout=20,
-        )
-        r.raise_for_status()
-        return [
-            {"titre": x.get("title", ""), "lien": x.get("link", ""), "extrait": x.get("snippet", "")}
-            for x in r.json().get("organic", [])[:n]
-        ]
+    for idx_s, cle in enumerate(_cles_serper_pool(), 1):
+        sid_s = f"serper#{idx_s}:search"
+        if ma.POOL_CLES.est_en_pause(sid_s, compter=True):
+            continue
+        try:
+            r = requests.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": cle, "Content-Type": "application/json"},
+                json={"q": requete, "num": n, "hl": "fr"},
+                timeout=20,
+            )
+            if r.status_code in (401, 403, 429):
+                ma.POOL_CLES.marquer_pause(sid_s, 300.0, f"{r.status_code} Serper")
+                continue
+            r.raise_for_status()
+            items = r.json().get("organic", [])[:n]
+            if items:
+                return [
+                    {"titre": x.get("title", ""), "lien": x.get("link", ""), "extrait": x.get("snippet", "")}
+                    for x in items
+                ]
+        except Exception:
+            continue
     from ddgs import DDGS
 
     res = DDGS().text(requete, max_results=n, region="fr-fr")
@@ -2241,27 +2357,11 @@ def _brouillon_reponse(com):
         {"role": "system", "content": consignes + "\n\n" + contexte},
         {"role": "user", "content": f"Vidéo : {com['video']}\nAuteur : {com['auteur']}\nCommentaire : {com['texte'][:800]}"},
     ]
-    derniere = None
-    secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
-    for fournisseur in ("groq", "gemini"):
-        try:
-            sortie = get_llm(fournisseur, 0.4).call(messages)
-            return str(sortie).strip().strip('"«» ')[:500]
-        except Exception as e:
-            derniere = e
-            if fournisseur == "groq" and ma.est_erreur_tool_use(e):
-                try:
-                    msgs_txt = _messages_sans_outils(messages)
-                    llm_sec = (
-                        get_llm("groq", 0.4, modele_force=secours_groq)
-                        if secours_groq != MODELES["groq"]
-                        else get_llm("groq", 0.4)
-                    )
-                    sortie = llm_sec.call(msgs_txt)
-                    return str(sortie).strip().strip('"«» ')[:500]
-                except Exception as e2:
-                    derniere = e2
-    raise RuntimeError(f"Brouillon impossible : {derniere}")
+    try:
+        sortie = _appel_llm(messages, temp_force=0.4)
+        return str(sortie).strip().strip('"«» ')[:500]
+    except Exception as e:
+        raise RuntimeError(f"Brouillon impossible : {e}")
 
 
 def preparer_reponses(max_n=5):
@@ -4366,141 +4466,213 @@ def _modele_principal_crew():
     return ("groq", (MODELES.get("groq") or "").strip())
 
 
+def _instancier_llm_slot(slot, temp):
+    """Instancie un LLM pour un slot du pool fusionné (préserve l'appel 2 args quand clé #1 + modèle par défaut)."""
+    prov = slot["fournisseur"]
+    mod = slot["modele"]
+    cle = slot.get("api_key") or ""
+    idx = int(slot.get("index") or 1)
+    est_mod_def = mod == MODELES.get(prov)
+    env_def = os.environ.get(f"{prov.upper()}_API_KEY", "").strip()
+    est_cle_def = (idx == 1) and (not cle or cle == env_def)
+    if est_mod_def and est_cle_def:
+        return get_llm(prov, temp)
+    if est_cle_def:
+        return get_llm(prov, temp, modele_force=mod)
+    return get_llm(prov, temp, modele_force=mod, api_key_force=cle)
+
+
 def _llm_agent(fournisseur, temp):
-    """Par défaut tous les agents utilisent Groq (un seul fournisseur = moins de pannes). LLM_AGENTS = 'ollama' utilise Ollama local ; 'mix' rétablit Gemini et OpenRouter."""
+    """Sélectionne le LLM d'un agent via le pool fusionné :
+    - `LLM_AGENTS = 'pool'` (défaut) : fusionne TOUTES tes clés (Groq, Gemini, OpenRouter, Mistral, OpenAI, Ollama) en rotation équilibrée.
+    - `LLM_AGENTS = 'groq'` : tourne sur toutes tes clés Groq (`GROQ_API_KEY`, `_2`, `GROQ_API_KEYS`...).
+    - `LLM_AGENTS = 'mix'` : privilégie le fournisseur de l'agent tout en profitant du pool multi-clés.
+    - `LLM_AGENTS = 'ollama'` : force Ollama local."""
     force = _LLM_FORCE_CTX.get()
     if force is not None:
+        if isinstance(force, dict):
+            return _instancier_llm_slot(force, temp)
+        if len(force) == 3:
+            prov_f, mod_f, cle_f = force
+            return get_llm(prov_f, temp, modele_force=mod_f, api_key_force=cle_f)
         prov_f, mod_f = force
         if mod_f and mod_f != MODELES.get(prov_f):
             return get_llm(prov_f, temp, modele_force=mod_f)
         return get_llm(prov_f, temp)
-    mode = secret("LLM_AGENTS", "groq").strip().lower()
+
+    mode = secret("LLM_AGENTS", "pool").strip().lower()
     if mode == "ollama":
         return get_llm("ollama", temp)
-    if mode != "mix":
-        fournisseur = "groq"
-    return get_llm(fournisseur, temp)
+    if mode == "groq":
+        slots_g = _slots_llm_pool(inclure_eco=False, fournisseurs_filtres=("groq",))
+        choisis = ma.POOL_CLES.selectionner_slots(slots_g, mode=_mode_rotation_llm(), avancer_curseur=True)
+        return _instancier_llm_slot(choisis[0], temp) if choisis else get_llm("groq", temp)
+    if mode == "mix":
+        slots_m = _slots_llm_pool(inclure_eco=False)
+        choisis = ma.POOL_CLES.selectionner_slots(
+            slots_m, mode=_mode_rotation_llm(), preferer_fournisseur=fournisseur, avancer_curseur=False
+        )
+        return _instancier_llm_slot(choisis[0], temp) if choisis else get_llm(fournisseur, temp)
+    # Mode "pool" (défaut) : fusionne toutes les clés disponibles en rotation équilibrée
+    slots_all = _slots_llm_pool(inclure_eco=False)
+    choisis = ma.POOL_CLES.selectionner_slots(slots_all, mode=_mode_rotation_llm(), avancer_curseur=False)
+    return _instancier_llm_slot(choisis[0], temp) if choisis else get_llm("groq", temp)
 
 
 def _candidats_secours_tool_use(motif="tool_use"):
-    """Liste ordonnée de replis ((fournisseur, modele) | None, sans_memoire, max_iter) filtrée par cooldown.
-    `motif` ∈ {'tool_use', 'quota', 'taille'}."""
+    """Compatibilité + liste ordonnée des slots de repli du pool fusionné filtrée par cooldown."""
     secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
-    eco_groq = secret("MODEL_GROQ_ECO", MODEL_GROQ_ECO_DEFAUT).strip() or MODEL_GROQ_ECO_DEFAUT
     groq_actuel = (MODELES.get("groq") or "").strip()
-    a_groq = bool(os.environ.get("GROQ_API_KEY", "").strip())
-    a_gemini = bool(os.environ.get("GEMINI_API_KEY", "").strip())
-    a_or = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
-
-    bruts = []
-    if motif == "quota":
-        if a_gemini:
-            bruts.append((("gemini", MODELES["gemini"]), True, _max_iter_agent()))
-        if a_or:
-            bruts.append((("openrouter", MODELES["openrouter"]), True, _max_iter_agent()))
-        if a_groq and eco_groq != groq_actuel:
-            bruts.append((("groq", eco_groq), True, _max_iter_agent()))
-    elif motif == "taille":
-        if a_gemini:
-            bruts.append((("gemini", MODELES["gemini"]), True, _max_iter_agent()))
-        if a_or:
-            bruts.append((("openrouter", MODELES["openrouter"]), True, _max_iter_agent()))
-        if a_groq:
-            bruts.append((("groq", eco_groq if eco_groq != groq_actuel else groq_actuel), True, max(4, _max_iter_agent() - 2)))
-    else:
-        if a_groq and secours_groq != groq_actuel:
-            bruts.append((("groq", secours_groq), False, max(10, _max_iter_agent() + 2)))
-        if a_gemini:
-            bruts.append((("gemini", MODELES["gemini"]), False, max(10, _max_iter_agent() + 2)))
-        if a_or:
-            bruts.append((("openrouter", MODELES["openrouter"]), False, max(10, _max_iter_agent() + 2)))
-        if a_groq:
-            bruts.append((("groq", secours_groq), True, max(12, _max_iter_agent() + 4)))
-
+    slots = _slots_llm_pool(inclure_eco=True)
+    ordonnes = ma.POOL_CLES.selectionner_slots(slots, mode=_mode_rotation_llm(), avancer_curseur=False)
     candidats, vus = [], set()
-    for pair, sm, mi in bruts:
-        if pair is not None:
-            cle = _cle_cooldown_llm(pair[0], pair[1])
-            if ma.fournisseur_est_sature(cle, compter=True):
-                continue
-        sig = (pair, sm)
+    if motif == "tool_use" and secours_groq != groq_actuel:
+        for idx_g, cle_g in enumerate(_cles_llm_pool().get("groq") or [], 1):
+            s_sec = {
+                "id": f"groq#{idx_g}:{secours_groq.lower()}",
+                "cle_id": f"groq#{idx_g}",
+                "label": f"groq #{idx_g} secours ({ma.masquer_cle_courte(cle_g)})",
+                "fournisseur": "groq",
+                "index": idx_g,
+                "api_key": cle_g,
+                "modele": secours_groq,
+                "eco": False,
+            }
+            if not ma.POOL_CLES.est_en_pause(s_sec["id"], compter=False):
+                candidats.append((s_sec, False, max(10, _max_iter_agent() + 2)))
+                vus.add((s_sec["id"], False))
+    for s in ordonnes:
+        sm = motif in ("quota", "taille")
+        mi = (
+            max(4, _max_iter_agent() - 2) if (motif == "taille" and s.get("eco"))
+            else (max(10, _max_iter_agent() + 2) if motif == "tool_use" else _max_iter_agent())
+        )
+        sig = (s["id"], sm)
         if sig not in vus:
             vus.add(sig)
-            candidats.append((pair, sm, mi))
-    if not candidats and motif == "tool_use":
-        candidats.append((None, True, max(10, _max_iter_agent() + 2)))
+            candidats.append((s, sm, mi))
+    if motif == "tool_use" and ordonnes:
+        s0 = ordonnes[0]
+        if (s0["id"], True) not in vus:
+            candidats.append((s0, True, max(12, _max_iter_agent() + 4)))
     return candidats
 
 
 def _executer_crew_robuste(fabrique_run):
-    """Exécute un workflow CrewAI sans gaspiller de requêtes :
-    - Si le modèle principal est déjà en cooldown 429, démarre directement sur un secours sain.
-    - Bascule automatiquement sur `tool_use_failed`, `429` (quota) ou `413` (prompt trop long),
-      avec un maximum de 3 essais de repli (2 sur quota/taille) pour ne jamais marteler une API saturée."""
-    prov_init, mod_init = _modele_principal_crew()
-    cle_init = _cle_cooldown_llm(prov_init, mod_init)
-    if ma.fournisseur_est_sature(cle_init, compter=False):
-        sains = _candidats_secours_tool_use("quota")
-        if sains:
-            pair0, sm0, mi0 = sains[0]
-            ma.fournisseur_est_sature(cle_init, compter=True)
-            ma.enregistrer_usage_llm(bascule=True)
-            tok_l = _LLM_FORCE_CTX.set(pair0) if pair0 is not None else None
-            tok_i = _MAX_ITER_FORCE_CTX.set(mi0)
-            try:
-                return fabrique_run(sm0)
-            except Exception as err_pre:
-                if pair0 is not None:
-                    _marquer_si_sature(pair0[0], pair0[1], err_pre)
-                err_orig = err_pre
-            finally:
-                if tok_l is not None:
-                    _LLM_FORCE_CTX.reset(tok_l)
-                _MAX_ITER_FORCE_CTX.reset(tok_i)
-        else:
-            err_orig = None
+    """Exécute un workflow CrewAI sur le pool multi-clés fusionné :
+    - Choisit automatiquement la clé/fournisseur sain suivant (`LLM_ROTATION=equilibre` ou `priorite`).
+    - Si une clé sature (429), expire (401/402), déborde (413), retire un modèle (404) ou fait un `tool_use_failed`,
+      la met en pause isolée et bascule instantanément sur la clé/fournisseur sain suivant."""
+    mode = secret("LLM_AGENTS", "pool").strip().lower()
+    if mode == "ollama":
+        slots_base = _slots_llm_pool(inclure_eco=False, fournisseurs_filtres=("ollama",))
+    elif mode == "groq":
+        slots_base = _slots_llm_pool(inclure_eco=True, fournisseurs_filtres=("groq",))
     else:
-        err_orig = None
+        slots_base = _slots_llm_pool(inclure_eco=True)
 
-    if err_orig is None:
-        try:
-            return fabrique_run(False)
-        except Exception as e:
-            err_orig = e
-            _marquer_si_sature(prov_init, mod_init, e)
+    # Si aucune clé réelle détectée (ex. environnement mocké sans env vars), exécution directe classique
+    if not slots_base:
+        return fabrique_run(False)
 
-    if ma.est_erreur_tool_use(err_orig):
-        motif, max_essais = "tool_use", 3
-    elif ma.est_erreur_quota(err_orig):
-        motif, max_essais = "quota", 2
-    elif ma.est_erreur_taille_contexte(err_orig):
-        motif, max_essais = "taille", 2
-    else:
+    secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
+    groq_actuel = (MODELES.get("groq") or "").strip()
+    ordonnes = ma.POOL_CLES.selectionner_slots(slots_base, mode=_mode_rotation_llm(), avancer_curseur=True)
+
+    # 1er essai sur le meilleur slot sain (round-robin LRU)
+    slot0 = ordonnes[0]
+    essayes = {slot0["id"]}
+    ma.POOL_CLES.marquer_tentative(slot0["id"])
+    tok_l = _LLM_FORCE_CTX.set(slot0)
+    err_orig = None
+    try:
+        res0 = fabrique_run(False)
+        ma.POOL_CLES.marquer_succes(slot0["id"])
+        return res0
+    except Exception as e:
+        err_orig = e
+        ma.POOL_CLES.marquer_echec(slot0, e)
+        _marquer_si_sature(slot0["fournisseur"], slot0["modele"], e)
+    finally:
+        _LLM_FORCE_CTX.reset(tok_l)
+
+    est_tu = ma.est_erreur_tool_use(err_orig)
+    est_q = ma.est_erreur_quota(err_orig)
+    est_t = ma.est_erreur_taille_contexte(err_orig)
+    est_cle_hs = ma.est_erreur_auth(err_orig) or ma.est_erreur_credit(err_orig) or ma.est_erreur_modele_introuvable(err_orig)
+    if not (est_tu or est_q or est_t or est_cle_hs):
         raise err_orig
 
-    candidats = _candidats_secours_tool_use(motif)[:max_essais]
-    for force_llm, sans_mem, max_it in candidats:
+    # Construit la file de secours parmi les AUTRES clés/modèles sains du pool (sans retenter la clé qui vient de casser)
+    suite = []
+    if est_tu and slot0["fournisseur"] == "groq" and secours_groq != groq_actuel:
+        s_sec = dict(slot0)
+        s_sec["modele"] = secours_groq
+        s_sec["id"] = f"groq#{slot0['index']}:{secours_groq.lower()}"
+        s_sec["eco"] = False
+        if s_sec["id"] not in essayes and not ma.POOL_CLES.est_en_pause(s_sec["id"]):
+            suite.append((s_sec, False, max(10, _max_iter_agent() + 2)))
+            essayes.add(s_sec["id"])
+
+    # Pour 413 (contexte trop gros), privilégie Gemini/OpenRouter (grandes fenêtres) avant Groq éco
+    autres_slots = _slots_llm_pool(inclure_eco=True) if mode == "groq" else slots_base
+    sains_restants = ma.POOL_CLES.selectionner_slots(autres_slots, mode=_mode_rotation_llm(), avancer_curseur=False)
+    if est_t:
+        sains_restants.sort(key=lambda s: (0 if s["fournisseur"] in ("gemini", "openrouter", "openai") else (2 if s.get("eco") else 1)))
+
+    for s in sains_restants:
+        if s["id"] in essayes:
+            continue
+        if (ma.est_erreur_auth(err_orig) or ma.est_erreur_credit(err_orig)) and s.get("cle_id") == slot0.get("cle_id"):
+            continue
+        if ma.POOL_CLES.est_en_pause(s["id"]):
+            continue
+        sm = bool(est_q or est_t)
+        mi = (
+            max(4, _max_iter_agent() - 2) if (est_t and s.get("eco"))
+            else (max(10, _max_iter_agent() + 2) if est_tu else _max_iter_agent())
+        )
+        suite.append((s, sm, mi))
+        essayes.add(s["id"])
+
+    if est_tu:
+        cible_sm = suite[0][0] if suite else slot0
+        suite.append((cible_sm, True, max(12, _max_iter_agent() + 4)))
+
+    max_essais = min(len(suite), 4 if len(slots_base) >= 3 else 3)
+    tentes_secours = 0
+    for s_alt, sans_mem, max_it in suite[:max_essais]:
+        tentes_secours += 1
         ma.enregistrer_usage_llm(bascule=True)
-        tok_llm = _LLM_FORCE_CTX.set(force_llm) if force_llm is not None else None
+        ma.POOL_CLES.marquer_tentative(s_alt["id"])
+        tok_llm = _LLM_FORCE_CTX.set(s_alt)
         tok_it = _MAX_ITER_FORCE_CTX.set(max_it)
         try:
-            return fabrique_run(sans_mem)
+            res = fabrique_run(sans_mem)
+            ma.POOL_CLES.marquer_succes(s_alt["id"])
+            return res
         except Exception as e_sec:
-            if force_llm is not None:
-                _marquer_si_sature(force_llm[0], force_llm[1], e_sec)
+            ma.POOL_CLES.marquer_echec(s_alt, e_sec)
+            _marquer_si_sature(s_alt["fournisseur"], s_alt["modele"], e_sec)
             continue
         finally:
-            if tok_llm is not None:
-                _LLM_FORCE_CTX.reset(tok_llm)
+            _LLM_FORCE_CTX.reset(tok_llm)
             _MAX_ITER_FORCE_CTX.reset(tok_it)
 
-    # Si c'est un très court blocage TPM (≤ 10s) et qu'aucun modèle de secours n'était dispo, 1 seule attente propre
-    if motif == "quota" and not candidats:
+    # Si toutes les clés étaient saturées sur un très court blocage TPM (≤ 10s), 1 seule attente propre
+    if est_q and tentes_secours == 0:
         delai = ma.extraire_delai_retry(err_orig, max_sec=10.0)
         if delai > 0:
             time.sleep(delai + 0.5)
             ma.enregistrer_usage_llm(bascule=True)
-            return fabrique_run(True)
+            ma.POOL_CLES.marquer_tentative(slot0["id"])
+            tok_l2 = _LLM_FORCE_CTX.set(slot0)
+            try:
+                res_w = fabrique_run(True)
+                ma.POOL_CLES.marquer_succes(slot0["id"])
+                return res_w
+            finally:
+                _LLM_FORCE_CTX.reset(tok_l2)
     raise err_orig
 
 
@@ -5417,8 +5589,10 @@ def expliquer_erreur(e):
                 "Ajoute `GEMINI_API_KEY` ou `OPENROUTER_API_KEY` dans les secrets Streamlit (repli automatique), ou réessaie demain."
             )
         return "Les modèles gratuits sont temporairement saturés (limite par minute `429`). Réessaie dans 1 minute ou ajoute `GEMINI_API_KEY`."
-    if "401" in bas or "api key" in bas or "api_key" in bas or "authentication" in bas:
-        return "Une clé API est refusée : vérifie GROQ_API_KEY dans les secrets (et GEMINI_API_KEY si tu utilises Gemini)."
+    if ma.est_erreur_credit(t):
+        return "Crédit API épuisé (`402`) sur cette clé : ajoute une autre clé (ex. `GEMINI_API_KEY`, `GROQ_API_KEY_2`, `MISTRAL_API_KEY`) dans les secrets Streamlit."
+    if ma.est_erreur_auth(t) or "api key" in bas or "api_key" in bas or "authentication" in bas:
+        return "Une clé API est refusée (`401`) : lance `/cles` (ou onglet Connexions → Tester mes clés) pour voir laquelle corriger."
     if "404" in bas or "not found" in bas or "does not exist" in bas or "decommissioned" in bas:
         return "Un modèle est introuvable ou retiré : vérifie MODEL_GROQ (et MODEL_GEMINI) dans les secrets."
     if "importerror" in bas or "no module" in bas or "modulenotfound" in bas:
@@ -5597,111 +5771,88 @@ def _compacter_messages_llm(messages, garder_recent=4, max_chars_msg=800):
 
 
 # ---- cerveau de la conversation ----
-def _appel_llm(messages):
-    try:
-        temp = float(secret("TEMP_CONVERSATION", "0.75") or 0.75)
-    except Exception:
-        temp = 0.75
+def _appel_llm(messages, temp_force=None):
+    """Appelle le pool multi-clés & multi-fournisseurs fusionné (round-robin LRU, cooldowns par clé,
+    bascule instantanée sur 429/401/402/404, compactage auto sur 413, secours sur tool_use_failed)."""
+    if temp_force is not None:
+        temp = float(temp_force)
+    else:
+        try:
+            temp = float(secret("TEMP_CONVERSATION", "0.75") or 0.75)
+        except Exception:
+            temp = 0.75
     temp = max(0.0, min(temp, 1.5))
-    cles = {
-        "groq": os.environ.get("GROQ_API_KEY", "").strip(),
-        "gemini": os.environ.get("GEMINI_API_KEY", "").strip(),
-        "openrouter": os.environ.get("OPENROUTER_API_KEY", "").strip(),
-    }
-    fournisseurs = [f for f in ("groq", "gemini", "openrouter") if cles.get(f)] or ["groq", "gemini", "openrouter"]
+
+    slots = _slots_llm_pool(inclure_eco=True)
+    if not slots:
+        # Compatibilité si aucune clé réelle n'est renseignée (ex. tests unitaires mockés)
+        slots = [
+            {"id": f"{f}#1:{MODELES[f].lower()}", "cle_id": f"{f}#1", "fournisseur": f, "index": 1, "api_key": "", "modele": MODELES[f], "eco": False}
+            for f in ("groq", "gemini", "openrouter")
+        ]
+
+    ordonnes = ma.POOL_CLES.selectionner_slots(slots, mode=_mode_rotation_llm(), avancer_curseur=True)
     secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
-    eco_groq = secret("MODEL_GROQ_ECO", MODEL_GROQ_ECO_DEFAUT).strip() or MODEL_GROQ_ECO_DEFAUT
     derniere = None
     msgs_courants = messages
     vu_tool_use = False
+    cles_mortes = set()
+    deja_compacte = False
 
-    # Saute les modèles déjà connus comme saturés (cooldown 429) s'il reste un autre fournisseur sain
-    sains = [f for f in fournisseurs if not ma.fournisseur_est_sature(_cle_cooldown_llm(f, MODELES[f]), compter=False)]
-    if sains:
-        for f_skip in fournisseurs:
-            if f_skip not in sains:
-                ma.fournisseur_est_sature(_cle_cooldown_llm(f_skip, MODELES[f_skip]), compter=True)
-        ordre = sains
-    else:
-        ordre = fournisseurs
-
-    a_autre_fournisseur = len(ordre) > 1
-    for fournisseur in ordre:
-        mod_courant = MODELES[fournisseur]
+    for pos, slot in enumerate(ordonnes):
+        if slot.get("cle_id") in cles_mortes:
+            continue
+        if pos > 0:
+            ma.enregistrer_usage_llm(bascule=True)
+        ma.POOL_CLES.marquer_tentative(slot["id"])
+        ma.enregistrer_usage_llm()
         try:
-            ma.enregistrer_usage_llm()
-            rep = str(get_llm(fournisseur, temp).call(msgs_courants)).strip()
+            rep = str(_instancier_llm_slot(slot, temp).call(msgs_courants)).strip()
             if rep:
+                ma.POOL_CLES.marquer_succes(slot["id"])
                 return rep
         except Exception as e:
             derniere = e
-            if ma.est_erreur_quota(e):
-                _marquer_si_sature(fournisseur, mod_courant, e)
-                # S'il n'y a pas d'autre fournisseur sain (ex. clé Groq seule), bascule sur le modèle Groq éco (quota séparé)
-                if (
-                    fournisseur == "groq"
-                    and not a_autre_fournisseur
-                    and eco_groq != mod_courant
-                    and not ma.fournisseur_est_sature(_cle_cooldown_llm("groq", eco_groq), compter=True)
-                ):
-                    try:
-                        ma.enregistrer_usage_llm(bascule=True)
-                        ma.enregistrer_usage_llm()
-                        rep = str(get_llm("groq", temp, modele_force=eco_groq).call(msgs_courants)).strip()
-                        if rep:
-                            return rep
-                    except Exception as e_eco:
-                        _marquer_si_sature("groq", eco_groq, e_eco)
-                        derniere = e_eco
+            ma.POOL_CLES.marquer_echec(slot, e)
+            _marquer_si_sature(slot["fournisseur"], slot["modele"], e)
+            if ma.est_erreur_auth(e) or ma.est_erreur_credit(e):
+                cles_mortes.add(slot.get("cle_id"))
                 continue
-            if ma.est_erreur_taille_contexte(e):
+            if ma.est_erreur_quota(e) or ma.est_erreur_modele_introuvable(e):
+                continue
+            if ma.est_erreur_taille_contexte(e) and not deja_compacte:
                 msgs_comp = _compacter_messages_llm(msgs_courants)
                 if msgs_comp != msgs_courants:
                     msgs_courants = msgs_comp
+                    deja_compacte = True
                     try:
                         ma.enregistrer_usage_llm(bascule=True)
                         ma.enregistrer_usage_llm()
-                        rep = str(get_llm(fournisseur, temp).call(msgs_courants)).strip()
+                        rep = str(_instancier_llm_slot(slot, temp).call(msgs_courants)).strip()
                         if rep:
+                            ma.POOL_CLES.marquer_succes(slot["id"])
                             return rep
                     except Exception as e_cmp:
+                        ma.POOL_CLES.marquer_echec(slot, e_cmp)
                         derniere = e_cmp
                 continue
             if ma.est_erreur_tool_use(e):
                 vu_tool_use = True
                 msgs_courants = _messages_sans_outils(msgs_courants)
-                if fournisseur == "groq":
+                if slot["fournisseur"] == "groq":
                     try:
                         ma.enregistrer_usage_llm(bascule=True)
                         ma.enregistrer_usage_llm()
-                        llm_sec = (
-                            get_llm("groq", temp, modele_force=secours_groq)
-                            if secours_groq != MODELES["groq"]
-                            else get_llm("groq", temp)
-                        )
-                        rep = str(llm_sec.call(msgs_courants)).strip()
+                        s_sec = dict(slot)
+                        if secours_groq != slot["modele"]:
+                            s_sec["modele"] = secours_groq
+                            s_sec["id"] = f"groq#{slot['index']}:{secours_groq.lower()}"
+                        rep = str(_instancier_llm_slot(s_sec, temp).call(msgs_courants)).strip()
                         if rep:
+                            ma.POOL_CLES.marquer_succes(s_sec["id"])
                             return rep
                     except Exception as e2:
                         derniere = e2
-    # Si tous les autres fournisseurs ont aussi échoué et que le modèle Groq éco n'a pas encore été tenté
-    if (
-        derniere is not None
-        and ma.est_erreur_quota(derniere)
-        and cles.get("groq")
-        and a_autre_fournisseur
-        and eco_groq != MODELES["groq"]
-        and not ma.fournisseur_est_sature(_cle_cooldown_llm("groq", eco_groq), compter=True)
-    ):
-        try:
-            ma.enregistrer_usage_llm(bascule=True)
-            ma.enregistrer_usage_llm()
-            rep = str(get_llm("groq", temp, modele_force=eco_groq).call(msgs_courants)).strip()
-            if rep:
-                return rep
-        except Exception as e_eco2:
-            _marquer_si_sature("groq", eco_groq, e_eco2)
-            derniere = e_eco2
     if vu_tool_use and derniere is not None:
         raise RuntimeError(f"Erreur tool_use_failed sur les modèles disponibles : {derniere}")
     raise RuntimeError(f"Aucun modèle disponible : {derniere}")
@@ -5827,7 +5978,7 @@ def _systeme(texte, autoriser_actions=True):
         "auditeur_conformite (audit 7 domaines légaux : RGPD, droits d'auteur, mentions légales, CGV, cookies, pub, paiement, score /100), "
         "prospecteur (entreprises/clients B2B), community_manager (publication YouTube/TikTok, hashtags, commentaires, visibilité), "
         "chercheur (recherche web, tendances, analyse), humaniseur (réécriture naturelle), equipe (si plusieurs métiers en même temps).\n"
-        "- Pour un raccourci instantané (ventes, stats, produits, commentaires, visibilite, prospects, github, memoire, site_search, keywords) "
+        "- Pour un raccourci instantané (ventes, stats, cles, memoire, produits, commentaires, visibilite, prospects, github, site_search, keywords) "
         "ou un workflow guidé (marketing, flow, youtube_audit, conformite), ajoute sur la DERNIÈRE ligne :\n"
         '[[ACTION:{"action":"ventes","periode":"30j"}]]  '
         "(ou {\"action\":\"stats\"}, {\"action\":\"memoire\",\"requete\":\"...\"}, "
@@ -5961,7 +6112,7 @@ def converser(chat_id, texte, envoyer, voix=False, autoriser_actions=True):
                 noter_mission(action, sujet_w, time.time() - t0, "échec", _masquer(e))
                 _conclure_mission(chat_cle, {"erreur": e}, envoyer, voix, chat_id_audio=chat_tg)
         threading.Thread(target=_exec_workflow, daemon=True).start()
-    elif action in ("ventes", "stats", "memoire", "site_search", "keywords", "produits", "commentaires", "visibilite", "prospects", "github"):
+    elif action in ("ventes", "stats", "memoire", "cles", "pool", "site_search", "keywords", "produits", "commentaires", "visibilite", "prospects", "github"):
         try:
             if action == "ventes":
                 res = resume_ventes(str(d.get("periode") or "30j"))
@@ -5972,7 +6123,9 @@ def converser(chat_id, texte, envoyer, voix=False, autoriser_actions=True):
                         res += "\n\n" + resume_ventes("30j")
                     except Exception:
                         pass
-                res += "\n\n" + ma.stats_economie_tokens()
+                res += "\n\n" + ma.stats_economie_tokens() + "\n\n" + resume_pool_api()
+            elif action in ("cles", "pool"):
+                res = resume_pool_api() + "\n\n" + diagnostic_cles_api()
             elif action == "memoire":
                 req_m = str(d.get("requete") or "").strip()
                 res = f"🧠 {_statut_memoire_resume()}\n\n" + (ma.rappeler_memoire_agents(req_m, n=6) or "Aucun souvenir enregistré pour l'instant.")
@@ -6222,7 +6375,8 @@ async def aide_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• /conformite <url> — audit légal 7 domaines (score /100)",
             "• /site <url> <question> — recherche ciblée dans un site (WebsiteSearchTool)",
             "• /keywords <mots-clés> [pays=FR] — Google Keyword Planner / Google Suggest",
-            "• /stats — statistiques ventes SQLite (+ Chariow si relié)",
+            "• /stats — statistiques ventes SQLite + économie tokens + état du pool API",
+            "• /cles [reset] — teste toutes tes clés API fusionnées (0 token) · /pool",
             "• /memoire [question] — mémoire persistante des agents (memory=True)",
             "• /ventes [7j|30j|mois] — ventes Chariow",
             "• /produits — produits Chariow",
@@ -6480,7 +6634,21 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             morceaux.append(f"Chariow : {_masquer(e)}")
     morceaux.append(ma.stats_economie_tokens())
+    morceaux.append(resume_pool_api())
     await _envoyer_long_telegram(update.message, "\n\n".join(morceaux))
+
+
+async def cles_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    args = [a.strip().lower() for a in (context.args or []) if a.strip()]
+    if args and args[0] in ("reset", "debloquer", "débloquer"):
+        ma.POOL_CLES.reset_pauses()
+        await _envoyer_long_telegram(update.message, "🔄 Toutes les pauses (cooldowns) du pool ont été réinitialisées.\n\n" + resume_pool_api())
+        return
+    await update.message.reply_text("🔍 Vérification de toutes tes clés API (0 token LLM consommé)...")
+    diag = await asyncio.to_thread(diagnostic_cles_api)
+    await _envoyer_long_telegram(update.message, f"{resume_pool_api()}\n\n{diag}")
 
 
 async def memoire_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6767,22 +6935,26 @@ ETAT_BOT = get_etat_bot()
 
 
 def _masquer(texte):
-    """Cache les tokens sensibles (Telegram, GitHub, SMTP, Webhook, Tavily) dans n'importe quel message d'erreur."""
+    """Cache tous les tokens sensibles (pool LLM, Telegram, GitHub, SMTP, Webhook, Tavily, Serper, Google Ads)."""
     t = str(texte)
     gh_dyn = _chercher_secret_multi(_GITHUB_TOKEN_KEYS, ("github", "git"), _GITHUB_TOKEN_SUBKEYS)
+    cles_pool = [c for liste in _cles_llm_pool().values() for c in liste]
     extras = (
         secret("SMTP_PASSWORD").strip(),
         secret("WEBHOOK_SECRET").strip(),
-        secret("TAVILY_API_KEY").strip(),
         secret("GOOGLE_ADS_DEVELOPER_TOKEN").strip(),
         secret("GOOGLE_ADS_CLIENT_SECRET").strip(),
         secret("GOOGLE_ADS_REFRESH_TOKEN").strip(),
+        *cles_pool,
+        *_cles_tavily_pool(),
+        *_cles_serper_pool(),
     )
     for tok in (TELEGRAM_TOKEN, GITHUB_TOKEN, gh_dyn, *extras):
         if tok and len(tok) >= 4:
             t = t.replace(tok, "***")
     t = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot***", t)
     t = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b", "gh***", t)
+    t = re.sub(r"\b(?:gsk_[A-Za-z0-9_-]{10,}|sk-or-v1-[A-Za-z0-9_-]{10,}|tvly-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,})\b", "***", t)
     return t
 
 
@@ -6869,6 +7041,7 @@ def construire_application():
         ("repondre", repondre_cmd), ("ignorer", ignorer_cmd), ("github", github_cmd),
         ("marketing", marketing_cmd), ("flow", flow_cmd), ("youtube", youtube_cmd),
         ("conformite", conformite_cmd), ("stats", stats_cmd), ("memoire", memoire_cmd),
+        ("cles", cles_cmd), ("pool", cles_cmd),
         ("site", site_cmd), ("keywords", keywords_cmd), ("motscles", keywords_cmd),
     ):
         app.add_handler(CommandHandler(nom, fonction))
@@ -7356,12 +7529,13 @@ with st.sidebar:
     st.title("🤖 Agence IA")
     st.caption("Console de pilotage de ton équipe d'agents")
     st.markdown("**Connexions**")
+    nb_llm_lat = _nb_cles_llm_total()
     for libelle_c, ok_c in (
-        ("IA (Groq)", _a_secret("GROQ_API_KEY")),
+        (f"Pool IA ({nb_llm_lat} clé{'s' if nb_llm_lat > 1 else ''})", nb_llm_lat > 0),
         ("Mémoire (memory=True)", bool(ma.options_memoire_crew(secret).get("memory"))),
         ("Telegram (bot)", bool(TELEGRAM_TOKEN)),
         ("GitHub", github_est_configure()),
-        ("Tavily (web)", _a_secret("TAVILY_API_KEY")),
+        (f"Tavily ({len(_cles_tavily_pool())} clé{'s' if len(_cles_tavily_pool()) > 1 else ''})" if _cles_tavily_pool() else "Tavily (web)", bool(_cles_tavily_pool())),
         ("Keyword Planner (Google Ads)", ma.google_ads_est_configure(secret)),
         ("Email SMTP", _a_secret("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD")),
         ("YouTube", _a_secret("YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN")),
@@ -7709,6 +7883,25 @@ with t_shop:
 
 # ---------- 🔌 Connexions ----------
 with t_conn:
+    st.subheader("🔀 Pool API fusionné & testeur de clés (0 token)")
+    st.caption(
+        "Toutes tes clés configurées (Groq, Gemini, OpenRouter, Mistral, OpenAI, Ollama — simples, numérotées `*_2`, `*_3` ou listes `*_API_KEYS`) "
+        "sont fusionnées automatiquement avec rotation équilibrée et pause isolée par clé en cas de `429`."
+    )
+    st.text(resume_pool_api())
+    st.caption(ma.stats_economie_tokens())
+    p1, p2 = st.columns(2)
+    with p1:
+        if st.button("🔍 Tester toutes mes clés API (0 token)", key="btn_test_pool_api"):
+            with st.spinner("Test en cours (0 token LLM consommé)..."):
+                st.session_state["diag_pool_api"] = diagnostic_cles_api()
+    with p2:
+        if st.button("🔄 Réinitialiser les pauses (cooldowns)", key="btn_reset_pool_api"):
+            ma.POOL_CLES.reset_pauses()
+            st.success("Toutes les pauses du pool ont été remises à zéro.")
+    if st.session_state.get("diag_pool_api"):
+        st.text(st.session_state["diag_pool_api"])
+
     st.subheader("📡 Telegram")
     st.write(f"Statut du bot : **{ETAT_BOT['statut']}**")
     if ETAT_BOT.get("erreur"):
@@ -7809,10 +8002,15 @@ with t_conn:
         'GITHUB_LECTURE_SEULE = "non"          # "oui" pour bloquer toute écriture des agents\n'
         'YT_PRIVACY = "public"                 # ou "private" / "unlisted"\n'
         'YT_CONTENU_IA = "non"                 # "oui" si contenu IA réaliste\n'
-        'LLM_AGENTS = "groq"                   # "groq", "ollama" (local) ou "mix" (Groq + Gemini + OpenRouter)\n'
+        'GROQ_API_KEY = "gsk_..."              # + GROQ_API_KEY_2, _3 ou GROQ_API_KEYS = "gsk_1, gsk_2"\n'
+        'GEMINI_API_KEY = "AIza..."            # + GEMINI_API_KEY_2 ou GEMINI_API_KEYS (Google AI Studio gratuit)\n'
+        'OPENROUTER_API_KEY = "sk-or-..."      # + OPENROUTER_API_KEY_2 (gratuit)\n'
+        'MISTRAL_API_KEY = ""                  # + MISTRAL_API_KEY_2 (optionnel, mistral-small-latest)\n'
+        'LLM_AGENTS = "pool"                   # "pool" (fusionne TOUTES tes clés), "groq", "mix" ou "ollama"\n'
+        'LLM_ROTATION = "equilibre"            # "equilibre" (round-robin) ou "priorite" (ordre fixe)\n'
         'OLLAMA_BASE_URL = ""                  # optionnel en local : "http://localhost:11434"\n'
         'CREWAI_MEMORY = "oui"                 # active memory=True + mémoire SQLite persistante\n'
-        'TAVILY_API_KEY = ""                   # optionnel : 1 000 recherches gratuites/mois (sinon DuckDuckGo)\n'
+        'TAVILY_API_KEY = ""                   # + TAVILY_API_KEY_2 ou TAVILY_API_KEYS (1 000 req/mois par clé)\n'
         'GOOGLE_ADS_DEVELOPER_TOKEN = ""       # optionnel : API Google Keyword Planner (volumes/CPC réels)\n'
         'GOOGLE_ADS_CLIENT_ID = ""             # sinon repli gratuit Google Suggest + import CSV GKP\n'
         'GOOGLE_ADS_CLIENT_SECRET = ""\n'
