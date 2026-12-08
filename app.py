@@ -210,9 +210,47 @@ def _cles_serper_pool():
     return ma.collecter_cles_api("serper", secret_fn=secret, mapping_secrets=_secrets_mapping())
 
 
+_MODE_RAPIDE_VERROU = threading.Lock()
+_MODE_RAPIDE_RUNTIME = None  # None = suit le secret MODE_RAPIDE ; True/False = bascule à chaud (UI / Telegram /rapide)
+
+
+def est_mode_rapide():
+    with _MODE_RAPIDE_VERROU:
+        if _MODE_RAPIDE_RUNTIME is not None:
+            return bool(_MODE_RAPIDE_RUNTIME)
+    return secret("MODE_RAPIDE", "non").strip().lower() in ("oui", "yes", "true", "1", "on")
+
+
+def definir_mode_rapide(actif):
+    global _MODE_RAPIDE_RUNTIME
+    with _MODE_RAPIDE_VERROU:
+        _MODE_RAPIDE_RUNTIME = None if actif is None else bool(actif)
+    return est_mode_rapide()
+
+
 def _mode_rotation_llm():
-    m = secret("LLM_ROTATION", "equilibre").strip().lower()
-    return m if m in ("equilibre", "équilibre", "priorite", "priorité", "round_robin", "rr", "balance", "auto") else "equilibre"
+    m = secret("LLM_ROTATION", "rapide").strip().lower()
+    if m in ("rapide", "fast", "turbo", "vitesse", "equilibre", "équilibre", "priorite", "priorité", "round_robin", "rr", "balance", "auto"):
+        return m
+    return "rapide"
+
+
+def _nb_cles_llm_rapides():
+    cles = _cles_llm_pool()
+    return sum(len(cles.get(f) or []) for f in ("groq", "gemini", "mistral", "openai")) + (1 if secret("OLLAMA_BASE_URL", "").strip() else 0)
+
+
+def _multi_cle_crew_actif():
+    return secret("MODE_MULTI_CLE_CREW", "oui").strip().lower() not in ("non", "no", "false", "0", "off")
+
+
+def _groq_reasoning_effort(modele=""):
+    """Effort de raisonnement Groq (`low` par défaut sur gpt-oss / qwen3 pour réduire latence et tokens cachés)."""
+    mod = str(modele or "").lower()
+    if not any(k in mod for k in ("gpt-oss", "qwen3", "deepseek-r1")):
+        return ""
+    eff = secret("GROQ_REASONING_EFFORT", "low").strip().lower()
+    return eff if eff in ("low", "medium", "high") else ""
 
 
 def _slots_llm_pool(inclure_eco=True, fournisseurs_filtres=None):
@@ -246,6 +284,13 @@ def resume_pool_api():
         mode=_mode_rotation_llm(),
         modele_groq_eco=eco_groq,
         ollama_url=secret("OLLAMA_BASE_URL", "").strip(),
+    )
+    eff_g = _groq_reasoning_effort(MODELES.get("groq", "")) or "auto"
+    mode_rap_txt = "ON" if est_mode_rapide() else "OFF"
+    mc_txt = "oui" if _multi_cle_crew_actif() else "non"
+    txt += (
+        f"\n⚡ Mode rapide : {mode_rap_txt} · max_rpm={_max_rpm_crew()} · max_iter={_max_iter_agent()} "
+        f"· max_tokens={_max_tokens_defaut()} · multi-clés/crew={mc_txt} · groq reasoning={eff_g}"
     )
     tv = _cles_tavily_pool()
     if tv:
@@ -332,7 +377,10 @@ def _max_tokens_defaut():
         v = int(secret("LLM_MAX_TOKENS", "1600") or 0)
     except Exception:
         v = 1600
-    return max(0, min(v, 8192))
+    v = max(0, min(v, 8192))
+    if est_mode_rapide():
+        return min(v, 1000) if v > 0 else 1000
+    return v
 
 
 def get_llm(fournisseur="groq", temp=0.2, modele_force=None, max_tokens=None, api_key_force=None):
@@ -345,6 +393,9 @@ def get_llm(fournisseur="groq", temp=0.2, modele_force=None, max_tokens=None, ap
             return LLM(model=modele, temperature=temp, base_url=base_url, **kw_opt)
         except TypeError:
             return LLM(model=modele, temperature=temp, base_url=base_url)
+    eff = _groq_reasoning_effort(modele) if fournisseur == "groq" else ""
+    if eff:
+        kw_opt["reasoning_effort"] = eff
     cle = api_key_force
     if not cle:
         cles_env = {
@@ -361,6 +412,12 @@ def get_llm(fournisseur="groq", temp=0.2, modele_force=None, max_tokens=None, ap
     try:
         return LLM(model=modele, temperature=temp, api_key=cle, **kw_opt)
     except TypeError:
+        kw_opt.pop("reasoning_effort", None)
+        if kw_opt:
+            try:
+                return LLM(model=modele, temperature=temp, api_key=cle, **kw_opt)
+            except TypeError:
+                pass
         return LLM(model=modele, temperature=temp, api_key=cle)
 
 
@@ -4432,6 +4489,9 @@ _LLM_FORCE_CTX = contextvars.ContextVar("_LLM_FORCE_CTX", default=None)
 _MAX_ITER_FORCE_CTX = contextvars.ContextVar("_MAX_ITER_FORCE_CTX", default=None)
 
 
+_CREW_SLOTS_CTX = contextvars.ContextVar("agence_crew_slots", default=None)
+
+
 def _max_iter_agent():
     force = _MAX_ITER_FORCE_CTX.get()
     if force is not None:
@@ -4440,20 +4500,31 @@ def _max_iter_agent():
         val = int(secret("AGENT_MAX_ITER", "8") or 8)
     except Exception:
         val = 8
-    return max(3, min(val, 25))
+    val = max(3, min(val, 25))
+    return min(val, 5) if est_mode_rapide() else val
 
 
 def _max_rpm_crew():
-    """Cadence max requêtes/minute par Crew (défaut 4 pour éviter les 429 sur les paliers gratuits)."""
-    try:
-        val = int(secret("CREW_MAX_RPM", "4") or 4)
-    except Exception:
-        val = 4
+    """Cadence max requêtes/minute par Crew : adaptative selon le nombre de clés rapides du pool
+    (6 RPM par clé rapide, plafonné à 24 ; >= 18 RPM en Mode ⚡ Rapide ; surchargeable via CREW_MAX_RPM)."""
+    brut = secret("CREW_MAX_RPM", "").strip()
+    if brut:
+        try:
+            val = int(brut)
+        except Exception:
+            val = 6
+    else:
+        nb_rap = max(1, _nb_cles_llm_rapides())
+        val = min(24, 6 * nb_rap)
+    if est_mode_rapide():
+        val = max(val, 18)
     return max(1, min(val, 30))
 
 
 def _guardrail_retries():
-    """Relances max par guardrail qualité (défaut 1 pour ne pas tripler les appels LLM)."""
+    """Relances max par guardrail qualité (défaut 1 ; 0 en Mode ⚡ Rapide pour supprimer la 2e passe)."""
+    if est_mode_rapide():
+        return 0
     try:
         val = int(secret("GUARDRAIL_MAX_RETRIES", "1") or 1)
     except Exception:
@@ -4520,6 +4591,18 @@ def _llm_agent(fournisseur, temp):
             return get_llm(prov_f, temp, modele_force=mod_f)
         return get_llm(prov_f, temp)
 
+    dist = _CREW_SLOTS_CTX.get()
+    if dist and dist.get("slots"):
+        liste_s = dist["slots"]
+        pos = dist["idx"] % len(liste_s)
+        dist["idx"] += 1
+        s_pick = liste_s[pos]
+        if s_pick["id"] not in dist["vus"]:
+            dist["vus"].add(s_pick["id"])
+            dist["utilises"].append(s_pick)
+            ma.POOL_CLES.marquer_tentative(s_pick["id"])
+        return _instancier_llm_slot(s_pick, temp)
+
     mode = secret("LLM_AGENTS", "pool").strip().lower()
     if mode == "ollama":
         return get_llm("ollama", temp)
@@ -4578,9 +4661,29 @@ def _candidats_secours_tool_use(motif="tool_use"):
     return candidats
 
 
+def _slots_fautifs_erreur(utilises, err):
+    """Dans un Crew multi-clés, cible uniquement le(s) slot(s) du fournisseur mentionné dans l'erreur
+    pour éviter de mettre en pause une clé saine d'un autre fournisseur."""
+    if len(utilises) <= 1:
+        return list(utilises)
+    txt = str(err or "").lower()
+    indices = {
+        "groq": ("groq", "gpt-oss", "qwen3", "gsk_"),
+        "gemini": ("gemini", "google", "generativelanguage", "vertex"),
+        "openrouter": ("openrouter", "sk-or-"),
+        "mistral": ("mistral",),
+        "openai": ("api.openai.com", "openaierror", "gpt-4", "gpt-5", "gpt-6"),
+        "ollama": ("ollama", "11434"),
+    }
+    touches = [s for s in utilises if any(k in txt for k in indices.get(s["fournisseur"], ()))]
+    return touches or [utilises[0]]
+
+
 def _executer_crew_robuste(fabrique_run):
     """Exécute un workflow CrewAI sur le pool multi-clés fusionné :
-    - Choisit automatiquement la clé/fournisseur sain suivant (`LLM_ROTATION=equilibre` ou `priorite`).
+    - En mode `rapide` (défaut) ou `equilibre` avec ≥ 2 clés saines, attribue des clés/fournisseurs différents
+      aux agents d'un même Crew (MODE_MULTI_CLE_CREW=oui) pour paralléliser les quotas.
+    - En Mode ⚡ Rapide, saute les embeddings réseau (la mémoire SQLite locale reste active) et accélère RPM/itérations.
     - Si une clé sature (429), expire (401/402), déborde (413), retire un modèle (404) ou fait un `tool_use_failed`,
       la met en pause isolée et bascule instantanément sur la clé/fournisseur sain suivant."""
     mode = secret("LLM_AGENTS", "pool").strip().lower()
@@ -4591,30 +4694,65 @@ def _executer_crew_robuste(fabrique_run):
     else:
         slots_base = _slots_llm_pool(inclure_eco=True)
 
+    sans_mem_init = est_mode_rapide()
+
     # Si aucune clé réelle détectée (ex. environnement mocké sans env vars), exécution directe classique
     if not slots_base:
-        return fabrique_run(False)
+        return fabrique_run(sans_mem_init)
 
     secours_groq = _modele_groq_secours()
     groq_actuel = (MODELES.get("groq") or "").strip()
-    ordonnes = ma.POOL_CLES.selectionner_slots(slots_base, mode=_mode_rotation_llm(), avancer_curseur=True)
+    rot_mode = _mode_rotation_llm()
+    ordonnes = ma.POOL_CLES.selectionner_slots(slots_base, mode=rot_mode, avancer_curseur=True)
 
-    # 1er essai sur le meilleur slot sain (round-robin LRU)
+    # Répartition multi-clés par agent dans un même Crew (sauf mode `priorite` strict)
+    slots_dist = [s for s in ordonnes if not s.get("eco") and (rot_mode not in ("rapide", "fast", "turbo", "vitesse") or s["fournisseur"] != "openrouter")]
+    utiliser_dist = (
+        _multi_cle_crew_actif()
+        and mode in ("pool", "groq", "mix")
+        and rot_mode not in ("priorite", "priorité")
+        and len(slots_dist) >= 2
+    )
+
     slot0 = ordonnes[0]
-    essayes = {slot0["id"]}
-    ma.POOL_CLES.marquer_tentative(slot0["id"])
-    tok_l = _LLM_FORCE_CTX.set(slot0)
     err_orig = None
-    try:
-        res0 = fabrique_run(False)
-        ma.POOL_CLES.marquer_succes(slot0["id"])
-        return res0
-    except Exception as e:
-        err_orig = e
-        ma.POOL_CLES.marquer_echec(slot0, e)
-        _marquer_si_sature(slot0["fournisseur"], slot0["modele"], e)
-    finally:
-        _LLM_FORCE_CTX.reset(tok_l)
+    essayes = set()
+    cles_fautives_ids = set()
+
+    if utiliser_dist:
+        dist_state = {"slots": slots_dist, "idx": 0, "utilises": [], "vus": set()}
+        tok_d = _CREW_SLOTS_CTX.set(dist_state)
+        try:
+            res0 = fabrique_run(sans_mem_init)
+            for su in dist_state["utilises"] or [slot0]:
+                ma.POOL_CLES.marquer_succes(su["id"])
+            return res0
+        except Exception as e:
+            err_orig = e
+            fautifs = _slots_fautifs_erreur(dist_state["utilises"] or [slot0], e)
+            for sf in fautifs:
+                essayes.add(sf["id"])
+                cles_fautives_ids.add(sf.get("cle_id"))
+                ma.POOL_CLES.marquer_echec(sf, e)
+                _marquer_si_sature(sf["fournisseur"], sf["modele"], e)
+            slot0 = fautifs[0]
+        finally:
+            _CREW_SLOTS_CTX.reset(tok_d)
+    else:
+        essayes.add(slot0["id"])
+        cles_fautives_ids.add(slot0.get("cle_id"))
+        ma.POOL_CLES.marquer_tentative(slot0["id"])
+        tok_l = _LLM_FORCE_CTX.set(slot0)
+        try:
+            res0 = fabrique_run(sans_mem_init)
+            ma.POOL_CLES.marquer_succes(slot0["id"])
+            return res0
+        except Exception as e:
+            err_orig = e
+            ma.POOL_CLES.marquer_echec(slot0, e)
+            _marquer_si_sature(slot0["fournisseur"], slot0["modele"], e)
+        finally:
+            _LLM_FORCE_CTX.reset(tok_l)
 
     est_tu = ma.est_erreur_tool_use(err_orig)
     est_q = ma.est_erreur_quota(err_orig)
@@ -4643,11 +4781,11 @@ def _executer_crew_robuste(fabrique_run):
     for s in sains_restants:
         if s["id"] in essayes:
             continue
-        if (ma.est_erreur_auth(err_orig) or ma.est_erreur_credit(err_orig)) and s.get("cle_id") == slot0.get("cle_id"):
+        if (ma.est_erreur_auth(err_orig) or ma.est_erreur_credit(err_orig)) and s.get("cle_id") in cles_fautives_ids:
             continue
         if ma.POOL_CLES.est_en_pause(s["id"]):
             continue
-        sm = bool(est_q or est_t)
+        sm = bool(sans_mem_init or est_q or est_t)
         mi = (
             max(4, _max_iter_agent() - 2) if (est_t and s.get("eco"))
             else (max(10, _max_iter_agent() + 2) if est_tu else _max_iter_agent())
@@ -6409,6 +6547,7 @@ async def aide_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• /keywords <mots-clés> [pays=FR] — Google Keyword Planner / Google Suggest",
             "• /stats — statistiques ventes SQLite + économie tokens + état du pool API",
             "• /cles [reset] — teste toutes tes clés API fusionnées (0 token) · /pool",
+            "• /rapide [on|off] — active/coupe le mode turbo (18+ RPM, 5 iter, 0 relance guardrail) · /turbo",
             "• /memoire [question] — mémoire persistante des agents (memory=True)",
             "• /ventes [7j|30j|mois] — ventes Chariow",
             "• /produits — produits Chariow",
@@ -6668,6 +6807,32 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     morceaux.append(ma.stats_economie_tokens())
     morceaux.append(resume_pool_api())
     await _envoyer_long_telegram(update.message, "\n\n".join(morceaux))
+
+
+async def rapide_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    args = [a.strip().lower() for a in (context.args or []) if a.strip()]
+    if not args:
+        nouveau = definir_mode_rapide(not est_mode_rapide())
+    elif args[0] in ("on", "oui", "1", "true", "actif", "activer"):
+        nouveau = definir_mode_rapide(True)
+    elif args[0] in ("off", "non", "0", "false", "inactif", "desactiver", "désactiver"):
+        nouveau = definir_mode_rapide(False)
+    else:
+        await update.message.reply_text("Usage : `/rapide` (bascule), `/rapide on` ou `/rapide off`.")
+        return
+    etat = "ACTIVÉ ⚡" if nouveau else "désactivé (mode normal)"
+    await _envoyer_long_telegram(
+        update.message,
+        f"Mode rapide {etat}\n"
+        f"• Cadence max : {_max_rpm_crew()} req/min\n"
+        f"• Étapes max/agent : {_max_iter_agent()}\n"
+        f"• Tokens max/réponse : {_max_tokens_defaut()}\n"
+        f"• Relances guardrail : {_guardrail_retries()}\n"
+        f"• Embeddings réseau : {'sautés (SQLite actif)' if nouveau else 'selon CREWAI_MEMORY'}\n"
+        f"• Rotation pool : {_mode_rotation_llm()} · multi-clés/crew={'oui' if _multi_cle_crew_actif() else 'non'}",
+    )
 
 
 async def cles_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -7073,7 +7238,7 @@ def construire_application():
         ("repondre", repondre_cmd), ("ignorer", ignorer_cmd), ("github", github_cmd),
         ("marketing", marketing_cmd), ("flow", flow_cmd), ("youtube", youtube_cmd),
         ("conformite", conformite_cmd), ("stats", stats_cmd), ("memoire", memoire_cmd),
-        ("cles", cles_cmd), ("pool", cles_cmd),
+        ("cles", cles_cmd), ("pool", cles_cmd), ("rapide", rapide_cmd), ("turbo", rapide_cmd),
         ("site", site_cmd), ("keywords", keywords_cmd), ("motscles", keywords_cmd),
     ):
         app.add_handler(CommandHandler(nom, fonction))
@@ -7575,6 +7740,17 @@ with st.sidebar:
         ("Chariow", _a_secret("CHARIOW_API_KEY")),
     ):
         st.write(f"{'✅' if ok_c else '⚪'} {libelle_c}")
+    st.markdown("**Performance**")
+    st.session_state["toggle_mode_rapide_ui"] = est_mode_rapide()
+    st.toggle(
+        "⚡ Mode rapide (turbo)",
+        help="Monte la cadence à ≥18 RPM, limite à 5 étapes / 1000 tokens, supprime la relance guardrail et garde uniquement la mémoire SQLite locale (instantanée).",
+        key="toggle_mode_rapide_ui",
+        on_change=lambda: definir_mode_rapide(bool(st.session_state.get("toggle_mode_rapide_ui"))),
+    )
+    st.caption(
+        f"Rotation : `{_mode_rotation_llm()}` · {_max_rpm_crew()} RPM · {_max_iter_agent()} iter · {_max_tokens_defaut()} tok"
+    )
     st.markdown("**Bot Telegram**")
     st.write(f"Statut : {ETAT_BOT['statut']}")
     proprio_lat = chat_proprietaire()
@@ -8039,7 +8215,10 @@ with t_conn:
         'OPENROUTER_API_KEY = "sk-or-..."      # + OPENROUTER_API_KEY_2 (gratuit)\n'
         'MISTRAL_API_KEY = ""                  # + MISTRAL_API_KEY_2 (optionnel, mistral-small-latest)\n'
         'LLM_AGENTS = "pool"                   # "pool" (fusionne TOUTES tes clés), "groq", "mix" ou "ollama"\n'
-        'LLM_ROTATION = "equilibre"            # "equilibre" (round-robin) ou "priorite" (ordre fixe)\n'
+        'LLM_ROTATION = "rapide"               # "rapide" (Groq+Gemini, OpenRouter en secours), "equilibre" ou "priorite"\n'
+        'GROQ_REASONING_EFFORT = "low"         # "low" (rapide + éco TPM), "medium", "high" ou "non"\n'
+        'MODE_MULTI_CLE_CREW = "oui"           # distribue des clés différentes aux agents d\'un même Crew\n'
+        'MODE_RAPIDE = "non"                   # "oui" pour activer le mode turbo dès le démarrage (ou /rapide)\n'
         'OLLAMA_BASE_URL = ""                  # optionnel en local : "http://localhost:11434"\n'
         'CREWAI_MEMORY = "oui"                 # active memory=True + mémoire SQLite persistante\n'
         'TAVILY_API_KEY = ""                   # + TAVILY_API_KEY_2 ou TAVILY_API_KEYS (1 000 req/mois par clé)\n'

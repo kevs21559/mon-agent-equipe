@@ -897,11 +897,15 @@ class PoolClesAPI:
     def selectionner_slots(
         self,
         slots: list[dict],
-        mode: str = "equilibre",
+        mode: str = "rapide",
         preferer_fournisseur: str | None = None,
         avancer_curseur: bool = True,
     ) -> list[dict]:
-        """Retourne les slots sains triés selon `mode` (`equilibre` round-robin LRU ou `priorite`).
+        """Retourne les slots sains triés selon `mode` :
+        - `rapide` (défaut) : alterne en round-robin LRU entre les fournisseurs rapides (Groq, Gemini, Mistral, OpenAI, Ollama)
+          et garde OpenRouter (`:free`, souvent plus lent) uniquement en roue de secours.
+        - `equilibre` : round-robin LRU entre TOUS les fournisseurs (OpenRouter inclus).
+        - `priorite` : ordre canonique fixe (`groq → gemini → openrouter → mistral → openai → ollama`).
         Si tous les slots sont en pause, renvoie uniquement celui qui se débloque le plus tôt."""
         if not slots:
             return []
@@ -930,8 +934,39 @@ class PoolClesAPI:
                 en_pause.sort(key=lambda x: x[0])
                 return [en_pause[0][1]]
 
-            mode_n = str(mode or "equilibre").strip().lower()
+            mode_n = str(mode or "rapide").strip().lower()
             pref = str(preferer_fournisseur or "").strip().lower()
+
+            if mode_n in ("rapide", "fast", "turbo", "vitesse"):
+                rapides = [item for item in sains_std if item[1]["fournisseur"] != "openrouter"]
+                lents = [item for item in sains_std if item[1]["fournisseur"] == "openrouter"]
+                n_rap = len(rapides)
+                off = self._curseur % n_rap if n_rap else 0
+                if avancer_curseur and n_rap > 1:
+                    self._curseur = (self._curseur + 1) % 1_000_000
+                rapides.sort(
+                    key=lambda item: (
+                        0 if (pref and item[1]["fournisseur"] == pref) else 1,
+                        self._etat.get(item[1]["id"], {}).get("appels", 0),
+                        self._etat.get(item[1]["id"], {}).get("dernier", 0.0),
+                        (item[0] - off) % max(1, len(slots)),
+                    )
+                )
+                sains_eco.sort(
+                    key=lambda item: (
+                        self._etat.get(item[1]["id"], {}).get("appels", 0),
+                        self._etat.get(item[1]["id"], {}).get("dernier", 0.0),
+                        item[0],
+                    )
+                )
+                lents.sort(
+                    key=lambda item: (
+                        self._etat.get(item[1]["id"], {}).get("appels", 0),
+                        item[0],
+                    )
+                )
+                # Ordre : fournisseurs rapides -> Groq éco rapide (20B) -> OpenRouter secours
+                return [s for _, s in rapides] + [s for _, s in sains_eco] + [s for _, s in lents]
 
             if mode_n in ("equilibre", "équilibre", "round_robin", "rr", "balance", "auto"):
                 n_std = len(sains_std)
