@@ -309,21 +309,51 @@ def options_memoire_crew(secret_fn, dossier_storage: str = "") -> dict:
     return opts
 
 
-def executer_crew_avec_memoire(fabrique_crew, secret_fn, agent_nom: str = "equipe", sujet: str = "", db_path: str = FICHIER_DB_DEFAUT) -> str:
+def est_erreur_tool_use(err) -> bool:
+    """Détecte une erreur Groq/LiteLLM `tool_use_failed` (ex. `Tool choice is none, but model called a tool`)."""
+    txt = str(err or "").lower()
+    if not txt:
+        return False
+    return any(
+        motif in txt
+        for motif in (
+            "tool_use_failed",
+            "tool choice is none",
+            "but model called a tool",
+            "but called a tool",
+            "not in request.tools",
+            "failed to call a function",
+            "attempted to call tool",
+        )
+    )
+
+
+def executer_crew_avec_memoire(
+    fabrique_crew,
+    secret_fn,
+    agent_nom: str = "equipe",
+    sujet: str = "",
+    db_path: str = FICHIER_DB_DEFAUT,
+    forcer_sans_memoire: bool = False,
+) -> str:
     """Exécute un Crew avec `memory=True` (PDF). Si l'embedder vectoriel échoue (ex. pas de clé OpenAI/Chroma),
     retente proprement avec la mémoire persistante SQLite afin que la mission ne plante jamais."""
-    opts_mem = options_memoire_crew(secret_fn)
+    opts_mem = {"memory": False} if forcer_sans_memoire else options_memoire_crew(secret_fn)
     try:
         crew = fabrique_crew(opts_mem)
         sortie = str(crew.kickoff())
     except Exception as e:
         msg = str(e).lower()
-        est_err_memoire = opts_mem.get("memory") and any(
-            k in msg
-            for k in (
-                "openai_api_key", "embedder", "embedding", "chroma", "chromadb",
-                "onnx", "sqlite3", "memory", "google-generativeai", "api_key",
-                "unexpected keyword argument 'memory'", "unexpected keyword argument 'embedder'",
+        est_err_memoire = (
+            opts_mem.get("memory")
+            and not est_erreur_tool_use(e)
+            and any(
+                k in msg
+                for k in (
+                    "openai_api_key", "embedder", "embedding", "chroma", "chromadb",
+                    "onnx", "sqlite3", "memory", "google-generativeai", "api_key",
+                    "unexpected keyword argument 'memory'", "unexpected keyword argument 'embedder'",
+                )
             )
         )
         if not est_err_memoire:
