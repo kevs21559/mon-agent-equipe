@@ -21,3 +21,16 @@ propriétaire. Un aperçu envoyé directement depuis le PC ne crée pas une prop
 sur le bot Cloud ; le transfert et l'état partagé de validation restent à raccorder.
 Les aperçus ne sont pas garantis pour les rendus trop volumineux, les chemins absents
 du résultat ou les appels directs à d'autres fonctions/outils hors du pipeline Monteur.
+
+## Livraison directe (mise à jour)
+
+`/monteur <demande>` appelle explicitement le pipeline Monteur plutôt que le Codeur.
+Le Monteur n'a plus les outils de lecture GitHub ; les autres agents les conservent.
+La création verticale et les outils coupe/sous-titres/cadrage/finalisation envoient
+maintenant leur rendu directement depuis l'outil, même hors du pipeline complet.
+Le livre vidéo utilise la même livraison. Si Telegram refuse sendVideo, une tentative
+sendDocument livre le MP4 original. Aucune publication ni proposition n'est créée par
+ces aperçus. Les échecs d'envoi sont annoncés, sans lien GitHub de remplacement.
+Une signature fichier/taille/date déduplique les aperçus réussis dans le processus
+(128 signatures maximum), sans promettre une déduplication après redémarrage.
+Les limites PC/Cloud, taille et secrets Telegram décrites plus haut restent applicables.
