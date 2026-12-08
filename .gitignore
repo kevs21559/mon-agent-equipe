@@ -27,3 +27,6 @@ sorties_videos/
 dist/
 build/
 .DS_Store
+
+# Journaux privés du worker vidéo
+resultats_worker/
