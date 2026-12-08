@@ -34,3 +34,31 @@ ces aperçus. Les échecs d'envoi sont annoncés, sans lien GitHub de remplaceme
 Une signature fichier/taille/date déduplique les aperçus réussis dans le processus
 (128 signatures maximum), sans promettre une déduplication après redémarrage.
 Les limites PC/Cloud, taille et secrets Telegram décrites plus haut restent applicables.
+
+## Images et animation illustrée
+
+La vidéo verticale standard produit désormais un fond illustré graphique local par
+scène, avec zoom/déplacement et fondus, en 720x1280 pour limiter la charge. Ce n'est pas
+un moteur d'animation de personnages ni une génération photoréaliste locale.
+Jusqu'à trois scènes sont envoyées comme photos Telegram avant le MP4 (leur échec
+n'empêche pas le rendu). Les miniatures et `/voir` pour JPEG/PNG utilisent aussi
+l'affichage photo lorsque la taille le permet.
+
+Exemples à demander au Monteur :
+- « Crée une courte vidéo illustrée sans voix sur notre boutique » : graphique local,
+  aucun générateur d'image externe.
+- Pour l'outil vidéo, une ligne `Bienvenue | fichier:photo.jpg` utilise une photo déjà
+  disponible dans le dossier images de l'exécuteur.
+- Une ligne `Notre produit | ia:un flacon de parfum sur une table` sollicite explicitement
+  le générateur externe existant ; ses conditions, quotas et disponibilité s'appliquent.
+  Une erreur de cette source n'est pas présentée comme une génération réussie.
+
+Un nouvel outil `Creer et envoyer une image Telegram` permet au Monteur d'envoyer une
+image seule : graphique local par défaut, source fournie ou `ia:` explicite en option.
+Les images fournies via la commande /fichier ne sont pas automatiquement copiées vers
+le dossier images et ne sont pas transférées au PC. Les sources doivent être accessibles
+à l'exécuteur. Le module `illustrations_video.py` doit être installé avec `app.py` lors
+de la mise à jour manuelle du PC.
+
+Vérification : test réel d'un MP4 lisible par MoviePy, dimensions verticales et images
+successives différentes ; appels Telegram simulés. Générateur externe non testé ici.

@@ -30,3 +30,6 @@ build/
 
 # Journaux privés du worker vidéo
 resultats_worker/
+
+# Environnement de vérification vidéo local
+.venv-test-video/
