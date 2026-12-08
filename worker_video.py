@@ -6,6 +6,12 @@ import time
 from liaison_video import appeler
 
 
+def fichiers_resultats(dossier):
+    """Ne jamais envoyer la configuration privée comme résultat."""
+    return sorted(p for p in dossier.glob('*.json')
+                  if len(p.stem) == 32 and all(c in '0123456789abcdef' for c in p.stem))
+
+
 def main():
     if not os.environ.get('VIDEO_QUEUE_URL') or not os.environ.get('VIDEO_QUEUE_TOKEN'):
         raise SystemExit('Configurer VIDEO_QUEUE_URL et VIDEO_QUEUE_TOKEN avant le lancement.')
@@ -21,7 +27,7 @@ def main():
     while True:
         # Résultat journalisé AVANT envoi ; après panne réseau, on renvoie sans refaire le montage.
         try:
-            for f in dossier.glob('*.json'):
+            for f in fichiers_resultats(dossier):
                 appeler('/complete', json.loads(f.read_text(encoding='utf-8')))
                 f.unlink()
             job = appeler('/claim', {})

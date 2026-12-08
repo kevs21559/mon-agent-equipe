@@ -24,6 +24,17 @@ class TestFile(unittest.TestCase):
             with self.assertRaises(ValueError):
                 f.terminer(j['id'], pris['bail'], 'doublon')
 
+    def test_worker_ignore_configuration_privee(self):
+        from worker_video import fichiers_resultats
+        with tempfile.TemporaryDirectory() as d:
+            dossier = Path(d)
+            prive = dossier / 'liaison_locale.json'
+            prive.write_text('{"token": "secret"}')
+            resultat = dossier / ('a' * 32 + '.json')
+            resultat.write_text('{}')
+            self.assertEqual(fichiers_resultats(dossier), [resultat])
+            self.assertTrue(prive.exists())
+
     def test_validation(self):
         with tempfile.TemporaryDirectory() as d:
             f = FileVideo(str(Path(d) / 'queue.db'))
