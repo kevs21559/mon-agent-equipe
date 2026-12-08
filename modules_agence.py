@@ -512,10 +512,559 @@ def stats_economie_tokens() -> str:
     return ligne
 
 
+def est_placeholder_cle(valeur: str) -> bool:
+    """Ignore les valeurs d'exemple (gsk_..., AIza..., sk-or-..., ta-cle-ici) pour ne pas polluer le pool."""
+    v = str(valeur or "").strip().strip("\"'").strip()
+    if not v or len(v) < 6:
+        return True
+    bas = v.lower()
+    if "..." in v or "…" in v:
+        return True
+    return any(
+        m in bas
+        for m in (
+            "ta-cle", "ta_cle", "votre-cle", "votre_cle", "your_api_key",
+            "your-api-key", "replace_me", "changeme", "exemple", "placeholder",
+        )
+    )
+
+
+def masquer_cle_courte(cle: str) -> str:
+    """Aperçu non sensible d'une clé (ex. `gsk_…9x2a`), sans jamais exposer le secret complet."""
+    c = str(cle or "").strip()
+    if len(c) < 12:
+        return "***"
+    return f"{c[:4]}…{c[-4:]}"
+
+
+def _decouper_liste_cles(brut) -> list[str]:
+    if brut is None:
+        return []
+    if isinstance(brut, (list, tuple)):
+        morceaux = [str(x or "") for x in brut]
+    else:
+        morceaux = re.split(r"[,;\r\n]+", str(brut))
+    out: list[str] = []
+    for m in morceaux:
+        v = m.strip().strip("\"'").strip()
+        if v and not est_placeholder_cle(v):
+            out.append(v)
+    return out
+
+
+_PREFIXES_CLES_API: dict[str, tuple[str, ...]] = {
+    "groq": ("GROQ_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "mistral": ("MISTRAL_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "tavily": ("TAVILY_API_KEY",),
+    "serper": ("SERPER_API_KEY",),
+}
+
+
+def collecter_cles_api(fournisseur: str, secret_fn=None, mapping_secrets: dict | None = None) -> list[str]:
+    """Fusionne toutes les clés configurées pour un fournisseur (dans `st.secrets` et `os.environ`) :
+    - clé simple (`GROQ_API_KEY`)
+    - liste (`GROQ_API_KEYS = "cle1, cle2"` ou liste TOML `["cle1", "cle2"]`)
+    - clés numérotées (`GROQ_API_KEY_1`, `GROQ_API_KEY_2`, ..., `GROQ_API_KEY2`, ...)
+    - sous-section TOML éventuelle (`[groq] api_key = ... / api_keys = [...]`)
+    Déduplique en conservant l'ordre et ignore les placeholders (`gsk_...`)."""
+    f = str(fournisseur or "").strip().lower()
+    prefixes = _PREFIXES_CLES_API.get(f, (f"{f.upper()}_API_KEY",))
+    trouvees: list[str] = []
+    vues: set[str] = set()
+
+    def _ajouter(val):
+        for c in _decouper_liste_cles(val):
+            if c not in vues:
+                vues.add(c)
+                trouvees.append(c)
+
+    # 1) Via secret_fn (clé principale + pluralisée)
+    if callable(secret_fn):
+        for pref in prefixes:
+            _ajouter(secret_fn(pref, ""))
+            _ajouter(secret_fn(pref + "S", ""))
+
+    # 2) Scan dynamique de mapping_secrets (st.secrets) puis os.environ pour toutes les clés numérotées / listes
+    sources = []
+    if isinstance(mapping_secrets, dict):
+        sources.append(mapping_secrets)
+    sources.append(dict(os.environ))
+
+    pat_list = [
+        re.compile(rf"^{re.escape(pref)}(?:S|_?(\d+))?$", re.I)
+        for pref in prefixes
+    ]
+    for src in sources:
+        paires_num: list[tuple[int, str, object]] = []
+        for k, v in src.items():
+            ks = str(k or "").strip()
+            # Sous-section TOML ex. [groq]
+            if ks.lower() == f and hasattr(v, "items"):
+                try:
+                    for sk, sv in dict(v).items():
+                        if re.match(r"^(?:api_?)?keys?(?:_?\d+)?$", str(sk), re.I):
+                            _ajouter(sv)
+                except Exception:
+                    pass
+                continue
+            if hasattr(v, "items"):
+                continue
+            for pat in pat_list:
+                m = pat.match(ks)
+                if m:
+                    num = int(m.group(1)) if m.group(1) else (0 if ks.upper().endswith("KEY") else 9999)
+                    paires_num.append((num, ks.lower(), v))
+                    break
+        paires_num.sort(key=lambda x: (x[0], x[1]))
+        for _, _, v in paires_num:
+            _ajouter(v)
+    return trouvees
+
+
+def est_erreur_auth(err) -> bool:
+    """Détecte une clé API invalide, expirée ou révoquée (`401`, `invalid_api_key`)."""
+    txt = str(err or "").lower()
+    if not txt:
+        return False
+    return any(
+        m in txt
+        for m in (
+            "401", "invalid_api_key", "invalid api key", "incorrect api key",
+            "api key not valid", "api_key_invalid", "unauthorized",
+            "authenticationerror", "permission_denied", "revoked",
+        )
+    )
+
+
+def est_erreur_credit(err) -> bool:
+    """Détecte un solde / crédit API épuisé (`402`, `insufficient_balance`)."""
+    txt = str(err or "").lower()
+    if not txt:
+        return False
+    return any(
+        m in txt
+        for m in (
+            "402", "payment required", "insufficient_balance",
+            "insufficient credit", "credit balance", "out of credits", "billing",
+        )
+    )
+
+
+def est_erreur_modele_introuvable(err) -> bool:
+    """Détecte un modèle retiré ou introuvable (`404`, `decommissioned`, `not found`)."""
+    txt = str(err or "").lower()
+    if not txt:
+        return False
+    return any(
+        m in txt
+        for m in (
+            "404", "model_not_found", "model not found", "does not exist",
+            "decommissioned", "notfounderror", "not supported for generatecontent",
+        )
+    )
+
+
+class PoolClesAPI:
+    """Routeur / pool fusionné multi-clés et multi-fournisseurs (Groq, Gemini, OpenRouter, Mistral, OpenAI, Ollama).
+    - Répartit la charge en round-robin / moindre utilisation (`equilibre`) ou en ordre fixe (`priorite`).
+    - Isole les cooldowns PAR CLÉ ET PAR MODÈLE : si la clé #1 sature (429), la clé #2 ou un autre fournisseur prend le relais instantanément."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._etat: dict[str, dict] = {}
+        self._cles_en_pause: dict[str, tuple[float, str]] = {}
+        self._curseur = 0
+
+    def _entry(self, slot_id: str) -> dict:
+        return self._etat.setdefault(
+            slot_id,
+            {"appels": 0, "succes": 0, "erreurs": 0, "dernier": 0.0, "pause_jusqua": 0.0, "raison": ""},
+        )
+
+    @staticmethod
+    def construire_slots(
+        cles_par_fournisseur: dict[str, list[str]],
+        modeles: dict[str, str],
+        ordre_fournisseurs: tuple[str, ...] = ("groq", "gemini", "openrouter", "mistral", "openai"),
+        modele_groq_eco: str = "",
+        inclure_eco: bool = True,
+        ollama_url: str = "",
+    ) -> list[dict]:
+        """Entrelace les clés des différents fournisseurs (groq#1, gemini#1, openrouter#1, groq#2, gemini#2...)
+        et ajoute en réserve les slots Groq économiques (quota TPM/TPD séparé par modèle)."""
+        files: list[list[dict]] = []
+        for f in ordre_fournisseurs:
+            mod = str(modeles.get(f) or "").strip()
+            cles = list(cles_par_fournisseur.get(f) or [])
+            if not mod or not cles:
+                continue
+            groupe = []
+            for idx, cle in enumerate(cles, 1):
+                sid = f"{f}#{idx}:{mod.lower()}"
+                groupe.append(
+                    {
+                        "id": sid,
+                        "cle_id": f"{f}#{idx}",
+                        "label": f"{f} #{idx} ({masquer_cle_courte(cle)})",
+                        "fournisseur": f,
+                        "index": idx,
+                        "api_key": cle,
+                        "modele": mod,
+                        "eco": False,
+                    }
+                )
+            files.append(groupe)
+
+        slots: list[dict] = []
+        max_len = max((len(g) for g in files), default=0)
+        for i in range(max_len):
+            for g in files:
+                if i < len(g):
+                    slots.append(g[i])
+
+        if ollama_url and str(modeles.get("ollama") or "").strip():
+            mod_o = str(modeles["ollama"]).strip()
+            slots.append(
+                {
+                    "id": f"ollama#1:{mod_o.lower()}",
+                    "cle_id": "ollama#1",
+                    "label": f"ollama local ({mod_o})",
+                    "fournisseur": "ollama",
+                    "index": 1,
+                    "api_key": "",
+                    "modele": mod_o,
+                    "eco": False,
+                }
+            )
+
+        mod_g_eco = str(modele_groq_eco or "").strip()
+        mod_g_std = str(modeles.get("groq") or "").strip()
+        if inclure_eco and mod_g_eco and mod_g_eco.lower() != mod_g_std.lower():
+            for idx, cle in enumerate(cles_par_fournisseur.get("groq") or [], 1):
+                slots.append(
+                    {
+                        "id": f"groq#{idx}:{mod_g_eco.lower()}",
+                        "cle_id": f"groq#{idx}",
+                        "label": f"groq #{idx} éco ({masquer_cle_courte(cle)})",
+                        "fournisseur": "groq",
+                        "index": idx,
+                        "api_key": cle,
+                        "modele": mod_g_eco,
+                        "eco": True,
+                    }
+                )
+        return slots
+
+    def est_en_pause(self, slot_id: str, compter: bool = False) -> bool:
+        maintenant = time.monotonic()
+        with self._lock:
+            e = self._etat.get(slot_id)
+            if e and e["pause_jusqua"] > maintenant:
+                if compter:
+                    with _ECO_LOCK:
+                        _USAGE_ECO["appels_evites_cooldown"] += 1
+                return True
+            if e and e["pause_jusqua"] > 0:
+                e["pause_jusqua"] = 0.0
+                e["raison"] = ""
+        return False
+
+    def selectionner_slots(
+        self,
+        slots: list[dict],
+        mode: str = "equilibre",
+        preferer_fournisseur: str | None = None,
+        avancer_curseur: bool = True,
+    ) -> list[dict]:
+        """Retourne les slots sains triés selon `mode` (`equilibre` round-robin LRU ou `priorite`).
+        Si tous les slots sont en pause, renvoie uniquement celui qui se débloque le plus tôt."""
+        if not slots:
+            return []
+        maintenant = time.monotonic()
+        sains_std: list[tuple[int, dict]] = []
+        sains_eco: list[tuple[int, dict]] = []
+        en_pause: list[tuple[float, dict]] = []
+        with self._lock:
+            for pos, s in enumerate(slots):
+                e = self._etat.get(s["id"])
+                cp_exp, _ = self._cles_en_pause.get(s.get("cle_id", ""), (0.0, ""))
+                exp_global = _COOLDOWNS_LLM.get(f"{s['fournisseur']}:{s['modele'].lower()}", 0.0) if s["index"] == 1 else 0.0
+                exp = max(e["pause_jusqua"] if e else 0.0, cp_exp, exp_global)
+                if exp > maintenant:
+                    en_pause.append((exp, s))
+                elif s.get("eco"):
+                    sains_eco.append((pos, s))
+                else:
+                    sains_std.append((pos, s))
+
+            if en_pause and (sains_std or sains_eco):
+                with _ECO_LOCK:
+                    _USAGE_ECO["appels_evites_cooldown"] += len(en_pause)
+
+            if not (sains_std or sains_eco):
+                en_pause.sort(key=lambda x: x[0])
+                return [en_pause[0][1]]
+
+            mode_n = str(mode or "equilibre").strip().lower()
+            pref = str(preferer_fournisseur or "").strip().lower()
+
+            if mode_n in ("equilibre", "équilibre", "round_robin", "rr", "balance", "auto"):
+                n_std = len(sains_std)
+                off = self._curseur % n_std if n_std else 0
+                if avancer_curseur and n_std > 1:
+                    self._curseur = (self._curseur + 1) % 1_000_000
+                sains_std.sort(
+                    key=lambda item: (
+                        0 if (pref and item[1]["fournisseur"] == pref) else 1,
+                        self._etat.get(item[1]["id"], {}).get("appels", 0),
+                        self._etat.get(item[1]["id"], {}).get("dernier", 0.0),
+                        (item[0] - off) % max(1, len(slots)),
+                    )
+                )
+                sains_eco.sort(
+                    key=lambda item: (
+                        self._etat.get(item[1]["id"], {}).get("appels", 0),
+                        self._etat.get(item[1]["id"], {}).get("dernier", 0.0),
+                        item[0],
+                    )
+                )
+            else:
+                if pref:
+                    sains_std.sort(key=lambda item: (0 if item[1]["fournisseur"] == pref else 1, item[1]["fournisseur"], item[1]["index"]))
+                else:
+                    # Ordre strict canonique par fournisseur puis index de clé (même si la clé #1 est en pause)
+                    ordre_pos = {"groq": 0, "gemini": 1, "openrouter": 2, "mistral": 3, "openai": 4, "ollama": 5}
+                    sains_std.sort(key=lambda item: (ordre_pos.get(item[1]["fournisseur"], 99), item[1]["index"], item[0]))
+
+        return [s for _, s in sains_std] + [s for _, s in sains_eco]
+
+    def marquer_tentative(self, slot_id: str) -> None:
+        with self._lock:
+            e = self._entry(slot_id)
+            e["appels"] += 1
+            e["dernier"] = time.monotonic()
+
+    def marquer_succes(self, slot_id: str) -> None:
+        with self._lock:
+            e = self._entry(slot_id)
+            e["succes"] += 1
+            e["pause_jusqua"] = 0.0
+            e["raison"] = ""
+
+    def liberer_cle(self, cle_id: str) -> None:
+        prefixe = f"{cle_id}:"
+        with self._lock:
+            self._cles_en_pause.pop(cle_id, None)
+            for sid, e in self._etat.items():
+                if sid.startswith(prefixe):
+                    e["pause_jusqua"] = 0.0
+                    e["raison"] = ""
+
+    def marquer_pause(self, slot_id: str, secondes: float, raison: str = "", toute_cle_id: str = "") -> None:
+        exp = time.monotonic() + min(max(1.0, float(secondes)), 1800.0)
+        with self._lock:
+            e = self._entry(slot_id)
+            e["pause_jusqua"] = max(e["pause_jusqua"], exp)
+            e["raison"] = raison
+            if toute_cle_id:
+                prev_exp, _ = self._cles_en_pause.get(toute_cle_id, (0.0, ""))
+                if exp >= prev_exp:
+                    self._cles_en_pause[toute_cle_id] = (exp, raison)
+                pref = f"{toute_cle_id}:"
+                for sid, st_e in self._etat.items():
+                    if sid.startswith(pref):
+                        st_e["pause_jusqua"] = max(st_e["pause_jusqua"], exp)
+                        st_e["raison"] = raison
+
+    def marquer_echec(self, slot: dict, err) -> None:
+        sid = slot["id"]
+        cle_id = slot.get("cle_id", "")
+        with self._lock:
+            self._entry(sid)["erreurs"] += 1
+        if est_erreur_auth(err):
+            self.marquer_pause(sid, 600.0, "401 clé refusée", toute_cle_id=cle_id)
+        elif est_erreur_credit(err):
+            self.marquer_pause(sid, 600.0, "402 crédit épuisé", toute_cle_id=cle_id)
+        elif est_erreur_modele_introuvable(err):
+            self.marquer_pause(sid, 600.0, "404 modèle introuvable")
+        elif est_erreur_quota(err):
+            delai = extraire_delai_retry(err, max_sec=12.0)
+            if est_erreur_quota_jour(err):
+                self.marquer_pause(sid, 300.0, "429 quota jour (TPD)")
+            elif delai > 0:
+                self.marquer_pause(sid, max(15.0, delai + 5.0), "429 TPM")
+            else:
+                self.marquer_pause(sid, 45.0, "429 minute (RPM/TPM)")
+
+    def resume(
+        self,
+        cles_par_fournisseur: dict[str, list[str]],
+        modeles: dict[str, str],
+        mode: str = "equilibre",
+        modele_groq_eco: str = "",
+        ollama_url: str = "",
+    ) -> str:
+        slots = self.construire_slots(
+            cles_par_fournisseur, modeles, modele_groq_eco=modele_groq_eco, inclure_eco=True, ollama_url=ollama_url
+        )
+        nb_cles = sum(len(v) for v in cles_par_fournisseur.values()) + (1 if ollama_url else 0)
+        repart = " · ".join(
+            f"{len(cles_par_fournisseur[f])} {f.capitalize()}"
+            for f in ("groq", "gemini", "openrouter", "mistral", "openai")
+            if cles_par_fournisseur.get(f)
+        )
+        if ollama_url:
+            repart = (repart + " · " if repart else "") + "1 Ollama local"
+        if not slots:
+            return "🔀 Pool API fusionné : aucune clé IA configurée (ajoute GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY ou MISTRAL_API_KEY)."
+        entete = f"🔀 Pool API fusionné ({mode}) : {nb_cles} clé(s) ({repart}) · {len(slots)} slot(s) de quota"
+        maintenant = time.monotonic()
+        lignes = [entete]
+        with self._lock:
+            for s in slots:
+                e = self._etat.get(s["id"], {})
+                cp_exp, cp_raison = self._cles_en_pause.get(s.get("cle_id", ""), (0.0, ""))
+                exp = max(e.get("pause_jusqua", 0.0), cp_exp)
+                raison = cp_raison if cp_exp >= e.get("pause_jusqua", 0.0) and cp_raison else (e.get("raison") or "429")
+                if exp > maintenant:
+                    stat = f"⏳ pause {int(exp - maintenant)}s ({raison})"
+                else:
+                    stat = "✅ prêt"
+                appels = e.get("appels", 0)
+                succes = e.get("succes", 0)
+                lignes.append(f"• {s['label']} [{s['modele']}] : {stat} · {succes}/{appels} ok")
+        return "\n".join(lignes)
+
+    def reset_pauses(self) -> None:
+        with self._lock:
+            self._cles_en_pause.clear()
+            for e in self._etat.values():
+                e["pause_jusqua"] = 0.0
+                e["raison"] = ""
+        with _ECO_LOCK:
+            _COOLDOWNS_LLM.clear()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._etat.clear()
+            self._cles_en_pause.clear()
+            self._curseur = 0
+
+
+POOL_CLES = PoolClesAPI()
+
+
+def tester_toutes_cles_api(
+    cles_par_fournisseur: dict[str, list[str]],
+    extras: dict[str, str] | None = None,
+    tavily_cles: list[str] | None = None,
+    serper_cles: list[str] | None = None,
+    modeles: dict[str, str] | None = None,
+    http_get=None,
+    timeout: int = 10,
+) -> tuple[str, list[dict]]:
+    """Teste toutes les clés API configurées en consommant **0 token LLM** (via GET /models ou /auth/key).
+    Met aussi à jour le pool : débloque les clés OK (200) et met en pause les clés invalides (401/403)."""
+    getter = http_get or (requests.get if requests is not None else None)
+    if getter is None:
+        return ("Module `requests` indisponible pour tester les clés.", [])
+    extras = extras or {}
+    modeles = modeles or {}
+    resultats: list[dict] = []
+
+    def _sonder(nom: str, apercu: str, url: str, headers: dict | None = None, cle_id: str = "", slot_id: str = ""):
+        t0 = time.monotonic()
+        try:
+            r = getter(url, headers=headers or {}, timeout=timeout)
+            ms = int((time.monotonic() - t0) * 1000)
+            code = int(getattr(r, "status_code", 0) or 0)
+            if 200 <= code < 300:
+                if cle_id:
+                    POOL_CLES.liberer_cle(cle_id)
+                resultats.append({"service": nom, "cle": apercu, "ok": True, "code": code, "ms": ms, "detail": f"OK (HTTP {code}, {ms} ms)"})
+            elif code in (401, 403):
+                if slot_id:
+                    POOL_CLES.marquer_pause(slot_id, 600.0, f"{code} clé refusée", toute_cle_id=cle_id)
+                resultats.append({"service": nom, "cle": apercu, "ok": False, "code": code, "ms": ms, "detail": f"Clé refusée (HTTP {code})"})
+            elif code == 402:
+                if slot_id:
+                    POOL_CLES.marquer_pause(slot_id, 600.0, "402 crédit épuisé", toute_cle_id=cle_id)
+                resultats.append({"service": nom, "cle": apercu, "ok": False, "code": code, "ms": ms, "detail": "Crédit épuisé (HTTP 402)"})
+            elif code == 429:
+                if slot_id:
+                    POOL_CLES.marquer_pause(slot_id, 45.0, "429 saturée")
+                resultats.append({"service": nom, "cle": apercu, "ok": False, "code": code, "ms": ms, "detail": "Saturée temporairement (HTTP 429)"})
+            else:
+                resultats.append({"service": nom, "cle": apercu, "ok": False, "code": code, "ms": ms, "detail": f"HTTP {code} ({ms} ms)"})
+        except Exception as e:
+            ms = int((time.monotonic() - t0) * 1000)
+            resultats.append({"service": nom, "cle": apercu, "ok": False, "code": 0, "ms": ms, "detail": f"Injoignable ({type(e).__name__})"})
+
+    endpoints = {
+        "groq": ("https://api.groq.com/openai/v1/models", lambda k: {"Authorization": f"Bearer {k}"}),
+        "gemini": ("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", lambda k: {"x-goog-api-key": k}),
+        "openrouter": ("https://openrouter.ai/api/v1/auth/key", lambda k: {"Authorization": f"Bearer {k}"}),
+        "mistral": ("https://api.mistral.ai/v1/models", lambda k: {"Authorization": f"Bearer {k}"}),
+        "openai": ("https://api.openai.com/v1/models", lambda k: {"Authorization": f"Bearer {k}"}),
+    }
+    for f, (url, mk_h) in endpoints.items():
+        cles = list(cles_par_fournisseur.get(f) or [])
+        if not cles:
+            resultats.append({"service": f.capitalize(), "cle": "—", "ok": None, "code": 0, "ms": 0, "detail": "Non configurée"})
+            continue
+        mod = str(modeles.get(f) or "").strip().lower()
+        for idx, c in enumerate(cles, 1):
+            _sonder(f"{f.capitalize()} #{idx}", masquer_cle_courte(c), url, mk_h(c), cle_id=f"{f}#{idx}", slot_id=f"{f}#{idx}:{mod}" if mod else "")
+
+    ollama_u = str(extras.get("ollama_url") or "").strip().rstrip("/")
+    if ollama_u:
+        _sonder("Ollama local", ollama_u, f"{ollama_u}/api/tags")
+
+    if tavily_cles:
+        for idx, c in enumerate(tavily_cles, 1):
+            valide_fmt = c.startswith("tvly-") and len(c) >= 16
+            resultats.append({
+                "service": f"Tavily #{idx}",
+                "cle": masquer_cle_courte(c),
+                "ok": True if valide_fmt else False,
+                "code": 0,
+                "ms": 0,
+                "detail": "Configurée (format OK, 0 crédit consommé)" if valide_fmt else "Format inhabituel (attendu tvly-...)",
+            })
+    if serper_cles:
+        for idx, c in enumerate(serper_cles, 1):
+            resultats.append({"service": f"Serper #{idx}", "cle": masquer_cle_courte(c), "ok": True, "code": 0, "ms": 0, "detail": "Configurée (0 crédit consommé)"})
+
+    tg = str(extras.get("telegram_token") or "").strip()
+    if tg:
+        _sonder("Telegram Bot", masquer_cle_courte(tg), f"https://api.telegram.org/bot{tg}/getMe")
+    gh = str(extras.get("github_token") or "").strip()
+    if gh:
+        _sonder("GitHub", masquer_cle_courte(gh), "https://api.github.com/user", {"Authorization": f"Bearer {gh}", "Accept": "application/vnd.github+json"})
+    ch = str(extras.get("chariow_key") or "").strip()
+    if ch:
+        _sonder("Chariow", masquer_cle_courte(ch), "https://api.chariow.com/v1/store", {"Authorization": f"Bearer {ch}"})
+    if extras.get("google_ads_ok"):
+        resultats.append({"service": "Google Ads (GKP)", "cle": "OAuth", "ok": True, "code": 0, "ms": 0, "detail": "5 secrets renseignés (0 quota consommé)"})
+
+    nb_ok = sum(1 for x in resultats if x["ok"] is True)
+    nb_ko = sum(1 for x in resultats if x["ok"] is False)
+    lignes = [f"🔍 Diagnostic des clés API (0 token LLM consommé) — {nb_ok} OK · {nb_ko} en erreur :"]
+    for x in resultats:
+        ico = "✅" if x["ok"] is True else ("❌" if x["ok"] is False else "⚪")
+        cle_txt = f" ({x['cle']})" if x["cle"] and x["cle"] != "—" else ""
+        lignes.append(f"{ico} {x['service']}{cle_txt} : {x['detail']}")
+    return ("\n".join(lignes), resultats)
+
+
 def reinitialiser_economie_tokens() -> None:
-    """Vide le cache outils, les cooldowns et les compteurs (utile pour tests ou reset manuel)."""
+    """Vide le cache outils, les cooldowns, le pool multi-clés et les compteurs (utile pour tests ou reset manuel)."""
     global _MEMOIRE_VEC_ECHEC
     CACHE_OUTILS.vider()
+    POOL_CLES.reset()
     with _ECO_LOCK:
         _MEMOIRE_VEC_ECHEC = False
         _COOLDOWNS_LLM.clear()
