@@ -153,16 +153,36 @@ GITHUB_TOKEN = _chercher_secret_multi(_GITHUB_TOKEN_KEYS, ("github", "git"), _GI
 GITHUB_REPO = _chercher_secret_multi(_GITHUB_REPO_KEYS, ("github", "git"), _GITHUB_REPO_SUBKEYS)
 GITHUB_BRANCH = _chercher_secret_multi(_GITHUB_BRANCH_KEYS, ("github", "git"), _GITHUB_BRANCH_SUBKEYS)
 
-MODEL_GROQ_SECOURS_DEFAUT = "groq/llama-3.3-70b-versatile"
-MODEL_GROQ_ECO_DEFAUT = "groq/llama-3.1-8b-instant"
+MODEL_GROQ_DEFAUT = "groq/openai/gpt-oss-120b"
+MODEL_GROQ_SECOURS_DEFAUT = "groq/qwen/qwen3.8-27b"
+MODEL_GROQ_ECO_DEFAUT = "groq/openai/gpt-oss-20b"
+MODEL_GEMINI_DEFAUT = "gemini/gemini-3.5-flash-lite"
+
+
+def _auto_migrer_modeles():
+    return secret("AUTO_MIGRER_MODELES", "oui").strip().lower() not in ("non", "no", "false", "0", "off")
+
+
+def _resoudre_modele(fournisseur, nom_secret, defaut):
+    brut = secret(nom_secret, defaut).strip() or defaut
+    return ma.normaliser_modele_llm(fournisseur, brut, auto_migrer=_auto_migrer_modeles(), defaut=defaut)
+
+
+def _modele_groq_eco():
+    return _resoudre_modele("groq", "MODEL_GROQ_ECO", MODEL_GROQ_ECO_DEFAUT)
+
+
+def _modele_groq_secours():
+    return _resoudre_modele("groq", "MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT)
+
 
 MODELES = {
-    "groq": secret("MODEL_GROQ", "groq/llama-3.3-70b-versatile"),
-    "gemini": secret("MODEL_GEMINI", "gemini/gemini-2.0-flash"),
-    "openrouter": secret("MODEL_OPENROUTER", "openrouter/openrouter/free"),
-    "mistral": secret("MODEL_MISTRAL", "mistral/mistral-small-latest"),
-    "openai": secret("MODEL_OPENAI", "openai/gpt-4o-mini"),
-    "ollama": secret("MODEL_OLLAMA", "ollama/llama3.1"),
+    "groq": _resoudre_modele("groq", "MODEL_GROQ", MODEL_GROQ_DEFAUT),
+    "gemini": _resoudre_modele("gemini", "MODEL_GEMINI", MODEL_GEMINI_DEFAUT),
+    "openrouter": _resoudre_modele("openrouter", "MODEL_OPENROUTER", "openrouter/openrouter/free"),
+    "mistral": _resoudre_modele("mistral", "MODEL_MISTRAL", "mistral/mistral-small-latest"),
+    "openai": _resoudre_modele("openai", "MODEL_OPENAI", "openai/gpt-4o-mini"),
+    "ollama": _resoudre_modele("ollama", "MODEL_OLLAMA", "ollama/llama3.1"),
 }
 
 
@@ -200,7 +220,7 @@ def _slots_llm_pool(inclure_eco=True, fournisseurs_filtres=None):
     if fournisseurs_filtres is not None:
         autorises = {x.strip().lower() for x in fournisseurs_filtres}
         cles = {k: v for k, v in cles.items() if k in autorises}
-    eco_groq = secret("MODEL_GROQ_ECO", MODEL_GROQ_ECO_DEFAUT).strip() or MODEL_GROQ_ECO_DEFAUT
+    eco_groq = _modele_groq_eco()
     ollama_u = secret("OLLAMA_BASE_URL", "").strip()
     if fournisseurs_filtres is not None and "ollama" not in {x.strip().lower() for x in fournisseurs_filtres}:
         ollama_u = ""
@@ -219,7 +239,7 @@ def _nb_cles_llm_total():
 
 
 def resume_pool_api():
-    eco_groq = secret("MODEL_GROQ_ECO", MODEL_GROQ_ECO_DEFAUT).strip() or MODEL_GROQ_ECO_DEFAUT
+    eco_groq = _modele_groq_eco()
     txt = ma.POOL_CLES.resume(
         _cles_llm_pool(),
         MODELES,
@@ -4521,7 +4541,7 @@ def _llm_agent(fournisseur, temp):
 
 def _candidats_secours_tool_use(motif="tool_use"):
     """Compatibilité + liste ordonnée des slots de repli du pool fusionné filtrée par cooldown."""
-    secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
+    secours_groq = _modele_groq_secours()
     groq_actuel = (MODELES.get("groq") or "").strip()
     slots = _slots_llm_pool(inclure_eco=True)
     ordonnes = ma.POOL_CLES.selectionner_slots(slots, mode=_mode_rotation_llm(), avancer_curseur=False)
@@ -4575,7 +4595,7 @@ def _executer_crew_robuste(fabrique_run):
     if not slots_base:
         return fabrique_run(False)
 
-    secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
+    secours_groq = _modele_groq_secours()
     groq_actuel = (MODELES.get("groq") or "").strip()
     ordonnes = ma.POOL_CLES.selectionner_slots(slots_base, mode=_mode_rotation_llm(), avancer_curseur=True)
 
@@ -5572,7 +5592,8 @@ def expliquer_erreur(e):
         return (
             "Le modèle Groq a tenté d'appeler un outil alors que l'appel d'outils était désactivé (`tool_use_failed`). "
             "Ce n'est PAS une erreur de token GitHub. "
-            "Conseil : mets `MODEL_GROQ = \"groq/llama-3.3-70b-versatile\"` (ou ajoute `GEMINI_API_KEY`) dans les secrets Streamlit, puis réessaie."
+            "Conseil : mets `MODEL_GROQ = \"groq/openai/gpt-oss-120b\"` et `MODEL_GROQ_SECOURS = \"groq/qwen/qwen3.8-27b\"` "
+            "(ou ajoute `GEMINI_API_KEY`) dans les secrets Streamlit, puis réessaie."
         )
     est_err_llm_http = any(k in bas for k in ("litellm.", "groqexception", "badrequesterror", "invalid_request_error"))
     if not est_err_llm_http and any(k in bas for k in ("github", "github_token", "repo_name", "pygithub")):
@@ -5593,8 +5614,13 @@ def expliquer_erreur(e):
         return "Crédit API épuisé (`402`) sur cette clé : ajoute une autre clé (ex. `GEMINI_API_KEY`, `GROQ_API_KEY_2`, `MISTRAL_API_KEY`) dans les secrets Streamlit."
     if ma.est_erreur_auth(t) or "api key" in bas or "api_key" in bas or "authentication" in bas:
         return "Une clé API est refusée (`401`) : lance `/cles` (ou onglet Connexions → Tester mes clés) pour voir laquelle corriger."
-    if "404" in bas or "not found" in bas or "does not exist" in bas or "decommissioned" in bas:
-        return "Un modèle est introuvable ou retiré : vérifie MODEL_GROQ (et MODEL_GEMINI) dans les secrets."
+    if ma.est_erreur_modele_introuvable(t):
+        return (
+            "Un modèle est introuvable ou retiré (`404`). "
+            f"Détail : {t[:180]} — "
+            "Lance `/cles` (0 token) pour voir quel fournisseur/modèle pose problème "
+            "(défauts actifs : `groq/openai/gpt-oss-120b`, `gemini/gemini-3.5-flash-lite`, `openrouter/openrouter/free`)."
+        )
     if "importerror" in bas or "no module" in bas or "modulenotfound" in bas:
         return "Un paquet manque : vérifie requirements.txt, puis fais Reboot app."
     return f"Détail technique : {t[:250]}"
@@ -5792,7 +5818,7 @@ def _appel_llm(messages, temp_force=None):
         ]
 
     ordonnes = ma.POOL_CLES.selectionner_slots(slots, mode=_mode_rotation_llm(), avancer_curseur=True)
-    secours_groq = secret("MODEL_GROQ_SECOURS", MODEL_GROQ_SECOURS_DEFAUT).strip() or MODEL_GROQ_SECOURS_DEFAUT
+    secours_groq = _modele_groq_secours()
     derniere = None
     msgs_courants = messages
     vu_tool_use = False
@@ -6323,7 +6349,13 @@ def _decrire_image_si_possible(octets, mime="image/jpeg"):
         from google.genai import types as gtypes
 
         client = genai.Client(api_key=cle)
-        modele = secret("MODEL_VISION", "gemini-2.0-flash").strip().replace("gemini/", "")
+        modele_norm = ma.normaliser_modele_llm(
+            "gemini",
+            secret("MODEL_VISION", "gemini-3.5-flash-lite").strip(),
+            auto_migrer=_auto_migrer_modeles(),
+            defaut=MODEL_GEMINI_DEFAUT,
+        )
+        modele = modele_norm.replace("gemini/", "", 1)
         rep = client.models.generate_content(
             model=modele,
             contents=[
