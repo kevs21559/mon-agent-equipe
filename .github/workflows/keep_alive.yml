@@ -14,12 +14,27 @@ jobs:
         env:
           APP_URL: ${{ secrets.STREAMLIT_APP_URL }}
         run: |
-          if [ -z "$APP_URL" ]; then
+          url="$(printf '%s' "$APP_URL" | tr -d '\r\n' | xargs)"
+          if [ -z "$url" ]; then
             echo "Secret STREAMLIT_APP_URL non défini : ajoute-le dans Settings > Secrets and variables > Actions."
             exit 0
           fi
-          code=$(curl -sS -L -o /dev/null -w "%{http_code}" --max-time 45 "$APP_URL" || echo "000")
-          echo "Ping $APP_URL -> HTTP $code"
-          if [ "$code" -lt 200 ] || [ "$code" -ge 400 ]; then
-            echo "Avertissement : réponse inattendue ($code)."
+          base="${url%/}"
+          cookies="$(mktemp)"
+          trap 'rm -f "$cookies"' EXIT
+
+          # 1) Endpoint de santé Streamlit (sans boucle de redirection 303)
+          health_code="$(curl -sS -A "Mozilla/5.0" -c "$cookies" -b "$cookies" --max-redirs 5 -L -o /dev/null -w "%{http_code}" --max-time 45 "${base}/_stcore/health" 2>/dev/null || true)"
+          health_code="${health_code:-000}"
+          echo "Ping /_stcore/health -> HTTP ${health_code}"
+
+          # 2) Page principale avec gestion des cookies (évite curl error 47 sur redirection 303 Streamlit Cloud)
+          code="$(curl -sS -A "Mozilla/5.0" -c "$cookies" -b "$cookies" --max-redirs 5 -o /dev/null -w "%{http_code}" --max-time 45 "${base}/" 2>/dev/null || true)"
+          code="${code:-000}"
+          echo "Ping app -> HTTP ${code}"
+
+          if [ "$health_code" = "200" ] || [ "$code" = "200" ] || [ "$code" = "302" ] || [ "$code" = "303" ]; then
+            echo "✅ Application jointe avec succès."
+          else
+            echo "⚠️ Réponse inattendue (health=${health_code}, app=${code})."
           fi
