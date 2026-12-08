@@ -623,7 +623,8 @@ def _charger_image(source):
         chemin = os.path.join(DOSSIER_IMAGES, os.path.basename(source[8:].strip()))
         with open(chemin, "rb") as f:
             return f.read()
-    if source.lower().startswith("ia:"):
+    est_ia_img = source.lower().startswith("ia:")
+    if est_ia_img:
         url = (
             "https://image.pollinations.ai/prompt/"
             + quote(source[3:].strip())
@@ -634,8 +635,36 @@ def _charger_image(source):
         url, timeout = source, 30
     else:
         raise ValueError("Source d'image inconnue (http..., ia:..., fichier:...).")
-    r = requests.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
-    r.raise_for_status()
+    essais_max = 3 if est_ia_img else 2
+    derniere_err = None
+    r = None
+    for tentative in range(essais_max):
+        try:
+            r = requests.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code in (429, 502, 503, 504, 529) and tentative + 1 < essais_max:
+                time.sleep(2.0 * (tentative + 1))
+                continue
+            r.raise_for_status()
+            derniere_err = None
+            break
+        except Exception as e_img:
+            derniere_err = e_img
+            e_bas = str(e_img).lower()
+            transitoire = (
+                ma.est_erreur_indisponible(e_img)
+                or ma.est_erreur_quota(e_img)
+                or "timeout" in e_bas
+                or "timed out" in e_bas
+                or "connection" in e_bas
+            )
+            if transitoire and tentative + 1 < essais_max:
+                time.sleep(2.0 * (tentative + 1))
+                continue
+            if est_ia_img and ma.est_erreur_indisponible(e_img):
+                raise RuntimeError(f"Générateur d'images Pollinations temporairement surchargé ({e_img}). Réessaie dans 1 minute.") from e_img
+            raise
+    if derniere_err is not None or r is None:
+        raise derniere_err or RuntimeError("Téléchargement d'image impossible.")
     if len(r.content) > 15_000_000:
         raise ValueError("Image trop lourde (15 Mo max).")
     _CACHE_IMG[source] = r.content
@@ -4669,7 +4698,7 @@ def _slots_fautifs_erreur(utilises, err):
     txt = str(err or "").lower()
     indices = {
         "groq": ("groq", "gpt-oss", "qwen3", "gsk_"),
-        "gemini": ("gemini", "google", "generativelanguage", "vertex"),
+        "gemini": ("gemini", "google", "genai", "generativelanguage", "vertex", "aiza"),
         "openrouter": ("openrouter", "sk-or-"),
         "mistral": ("mistral",),
         "openai": ("api.openai.com", "openaierror", "gpt-4", "gpt-5", "gpt-6"),
@@ -4756,9 +4785,10 @@ def _executer_crew_robuste(fabrique_run):
 
     est_tu = ma.est_erreur_tool_use(err_orig)
     est_q = ma.est_erreur_quota(err_orig)
+    est_indispo = ma.est_erreur_indisponible(err_orig)
     est_t = ma.est_erreur_taille_contexte(err_orig)
     est_cle_hs = ma.est_erreur_auth(err_orig) or ma.est_erreur_credit(err_orig) or ma.est_erreur_modele_introuvable(err_orig)
-    if not (est_tu or est_q or est_t or est_cle_hs):
+    if not (est_tu or est_q or est_indispo or est_t or est_cle_hs):
         raise err_orig
 
     # Construit la file de secours parmi les AUTRES clés/modèles sains du pool (sans retenter la clé qui vient de casser)
@@ -4785,7 +4815,7 @@ def _executer_crew_robuste(fabrique_run):
             continue
         if ma.POOL_CLES.est_en_pause(s["id"]):
             continue
-        sm = bool(sans_mem_init or est_q or est_t)
+        sm = bool(sans_mem_init or est_q or est_indispo or est_t)
         mi = (
             max(4, _max_iter_agent() - 2) if (est_t and s.get("eco"))
             else (max(10, _max_iter_agent() + 2) if est_tu else _max_iter_agent())
@@ -4817,11 +4847,11 @@ def _executer_crew_robuste(fabrique_run):
             _LLM_FORCE_CTX.reset(tok_llm)
             _MAX_ITER_FORCE_CTX.reset(tok_it)
 
-    # Si toutes les clés étaient saturées sur un très court blocage TPM (≤ 10s), 1 seule attente propre
-    if est_q and tentes_secours == 0:
-        delai = ma.extraire_delai_retry(err_orig, max_sec=10.0)
+    # Si toutes les clés étaient saturées (court blocage TPM ≤ 10s) ou en 503 temporaire, 1 seule attente propre
+    if (est_q or est_indispo) and tentes_secours == 0:
+        delai = 3.0 if est_indispo else ma.extraire_delai_retry(err_orig, max_sec=10.0)
         if delai > 0:
-            time.sleep(delai + 0.5)
+            time.sleep(delai if est_indispo else delai + 0.5)
             ma.enregistrer_usage_llm(bascule=True)
             ma.POOL_CLES.marquer_tentative(slot0["id"])
             tok_l2 = _LLM_FORCE_CTX.set(slot0)
@@ -5741,6 +5771,12 @@ def expliquer_erreur(e):
             "Le message ou le contexte envoyé est trop long pour le palier gratuit (`413` / limite de tokens). "
             "Envoie `/reset` sur Telegram pour alléger la conversation, ou cible une zone précise (ex. un fichier / plage de lignes)."
         )
+    if ma.est_erreur_indisponible(t):
+        return (
+            "Un serveur distant est temporairement surchargé (`503 UNAVAILABLE` / pic de trafic sur Gemini, Groq, OpenRouter ou Pollinations). "
+            "Le pool a tenté de basculer automatiquement sur tes autres clés : réessaie dans 30 à 60 secondes. "
+            f"Détail : {t[:160]}"
+        )
     if ma.est_erreur_quota(t):
         if ma.est_erreur_quota_jour(t):
             return (
@@ -5982,7 +6018,7 @@ def _appel_llm(messages, temp_force=None):
             if ma.est_erreur_auth(e) or ma.est_erreur_credit(e):
                 cles_mortes.add(slot.get("cle_id"))
                 continue
-            if ma.est_erreur_quota(e) or ma.est_erreur_modele_introuvable(e):
+            if ma.est_erreur_quota(e) or ma.est_erreur_indisponible(e) or ma.est_erreur_modele_introuvable(e):
                 continue
             if ma.est_erreur_taille_contexte(e) and not deja_compacte:
                 msgs_comp = _compacter_messages_llm(msgs_courants)
