@@ -21,7 +21,8 @@ def appeler(route, donnees=None):
     if parts.scheme != 'https' and not (parts.scheme == 'http' and parts.hostname in ('127.0.0.1', 'localhost')):
         raise ValueError('HTTPS obligatoire hors test local')
     req = Request(base + route, data=None if donnees is None else json.dumps(donnees).encode(),
-                  headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+                  headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
+                           'User-Agent': 'AgenceVideoWorker/1.0', 'Accept': 'application/json'})
     with urlopen(req, timeout=30) as res:
         return json.load(res)
 
