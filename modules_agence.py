@@ -654,7 +654,7 @@ def est_erreur_credit(err) -> bool:
 
 
 def est_erreur_modele_introuvable(err) -> bool:
-    """Détecte un modèle retiré ou introuvable (`404`, `decommissioned`, `not found`)."""
+    """Détecte un modèle retiré, décommissionné ou introuvable (`404`, `decommissioned`, `not found`)."""
     txt = str(err or "").lower()
     if not txt:
         return False
@@ -662,9 +662,131 @@ def est_erreur_modele_introuvable(err) -> bool:
         m in txt
         for m in (
             "404", "model_not_found", "model not found", "does not exist",
-            "decommissioned", "notfounderror", "not supported for generatecontent",
+            "decommissioned", "model_decommissioned", "not a valid model",
+            "notfounderror", "not supported for generatecontent",
+            "has been shut down", "no longer available", "retired",
         )
     )
+
+
+MODELES_DEFAUT_LLM: dict[str, str] = {
+    "groq": "groq/openai/gpt-oss-120b",
+    "groq_secours": "groq/qwen/qwen3.8-27b",
+    "groq_eco": "groq/openai/gpt-oss-20b",
+    "gemini": "gemini/gemini-3.5-flash-lite",
+    "openrouter": "openrouter/openrouter/free",
+    "mistral": "mistral/mistral-small-latest",
+    "openai": "openai/gpt-4o-mini",
+    "ollama": "ollama/llama3.1",
+    "embedder_google": "gemini-embedding-2",
+}
+
+_MIGRATIONS_MODELES: dict[str, dict[str, str]] = {
+    "groq": {
+        # Arrêtés le 16/08/2026 (palier gratuit & Developer)
+        "llama-3.3-70b-versatile": "groq/openai/gpt-oss-120b",
+        "llama-3.1-8b-instant": "groq/openai/gpt-oss-20b",
+        # Arrêtés 2025 / été 2026
+        "llama-3.1-70b-versatile": "groq/openai/gpt-oss-120b",
+        "llama-3.1-70b-specdec": "groq/openai/gpt-oss-120b",
+        "llama3-70b-8192": "groq/openai/gpt-oss-120b",
+        "llama3-8b-8192": "groq/openai/gpt-oss-20b",
+        "gemma2-9b-it": "groq/openai/gpt-oss-20b",
+        "deepseek-r1-distill-llama-70b": "groq/openai/gpt-oss-120b",
+        "qwen/qwen3-32b": "groq/openai/gpt-oss-120b",
+        "qwen-qwq-32b": "groq/openai/gpt-oss-120b",
+        "meta-llama/llama-4-scout-17b-16e-instruct": "groq/openai/gpt-oss-120b",
+        "meta-llama/llama-4-maverick-17b-128e-instruct": "groq/openai/gpt-oss-120b",
+        "moonshotai/kimi-k2-instruct-0905": "groq/openai/gpt-oss-120b",
+        "qwen/qwen3.6-27b": "groq/qwen/qwen3.8-27b",
+        "compound": "groq/openai/gpt-oss-120b",
+        "compound-mini": "groq/openai/gpt-oss-20b",
+        "groq/compound": "groq/openai/gpt-oss-120b",
+        "groq/compound-mini": "groq/openai/gpt-oss-20b",
+    },
+    "gemini": {
+        # Arrêtés (1.5, 2.0 le 01/06/2026, 2.5 déprécié/arrêté le 01/12/2026)
+        "gemini-1.5-flash": "gemini/gemini-3.5-flash-lite",
+        "gemini-1.5-flash-latest": "gemini/gemini-3.5-flash-lite",
+        "gemini-1.5-flash-8b": "gemini/gemini-3.5-flash-lite",
+        "gemini-1.5-pro": "gemini/gemini-3.8-flash",
+        "gemini-2.0-flash": "gemini/gemini-3.5-flash-lite",
+        "gemini-2.0-flash-001": "gemini/gemini-3.5-flash-lite",
+        "gemini-2.0-flash-exp": "gemini/gemini-3.5-flash-lite",
+        "gemini-2.0-flash-lite": "gemini/gemini-3.5-flash-lite",
+        "gemini-2.0-flash-lite-001": "gemini/gemini-3.5-flash-lite",
+        "gemini-2.0-flash-lite-preview": "gemini/gemini-3.5-flash-lite",
+        "gemini-2.0-flash-lite-preview-02-05": "gemini/gemini-3.5-flash-lite",
+        "gemini-2.5-flash": "gemini/gemini-3.5-flash-lite",
+        "gemini-2.5-flash-preview-09-25": "gemini/gemini-3.5-flash-lite",
+        "gemini-2.5-pro": "gemini/gemini-3.8-flash",
+        "gemini-3.5-flash": "gemini/gemini-3.6-flash",
+        "gemini-3.7-flash": "gemini/gemini-3.8-flash",
+    },
+    "mistral": {
+        "mistral-small-2506": "mistral/mistral-small-latest",
+        "magistral-small-2509": "mistral/mistral-small-latest",
+        "magistral-small-latest": "mistral/mistral-small-latest",
+        "open-mistral-nemo-2407": "mistral/mistral-small-latest",
+        "mistral-large-2411": "mistral/mistral-large-latest",
+    },
+    "openrouter": {
+        "free": "openrouter/openrouter/free",
+        "meta-llama/llama-3-8b-instruct:free": "openrouter/openrouter/free",
+    },
+}
+
+_MIGRATIONS_EMBEDDER_GOOGLE: dict[str, str] = {
+    "text-embedding-004": "gemini-embedding-2",
+    "models/text-embedding-004": "gemini-embedding-2",
+    "embedding-001": "gemini-embedding-2",
+    "models/embedding-001": "gemini-embedding-2",
+    "gemini-embedding-2-preview": "gemini-embedding-2",
+    "models/gemini-embedding-2-preview": "gemini-embedding-2",
+}
+
+
+def normaliser_modele_llm(fournisseur: str, modele: str, auto_migrer: bool = True, defaut: str = "") -> str:
+    """Garantit le bon préfixe LiteLLM (`groq/`, `gemini/`, `openrouter/`...) et remplace
+    automatiquement les modèles retirés/arrêtés connus par leur remplaçant officiel actif."""
+    f = str(fournisseur or "").strip().lower()
+    brut = str(modele or "").strip()
+    if not brut:
+        return defaut or MODELES_DEFAUT_LLM.get(f, "")
+
+    pref = f"{f}/"
+    # Cas spécial OpenRouter : "openrouter/free" (1 seul préfixe) doit devenir "openrouter/openrouter/free" pour LiteLLM
+    if f == "openrouter" and brut.lower() == "openrouter/free":
+        return "openrouter/openrouter/free"
+
+    if brut.lower().startswith(pref):
+        corps = brut[len(pref):].strip()
+    else:
+        corps = brut
+
+    if f == "gemini" and corps.lower().startswith("models/"):
+        corps = corps[7:].strip()
+
+    if auto_migrer:
+        table = _MIGRATIONS_MODELES.get(f, {})
+        cible = table.get(corps.lower()) or table.get(brut.lower())
+        if cible:
+            return cible
+
+    if f in ("groq", "gemini", "openrouter", "mistral", "openai", "ollama"):
+        return f"{pref}{corps}"
+    return brut
+
+
+def normaliser_modele_embedder_google(modele: str, avec_prefixe_models: bool = False) -> str:
+    """Remplace `text-embedding-004` (arrêté le 14/01/2026) par `gemini-embedding-2`."""
+    brut = str(modele or "").strip() or MODELES_DEFAUT_LLM["embedder_google"]
+    migre = _MIGRATIONS_EMBEDDER_GOOGLE.get(brut.lower(), brut)
+    if avec_prefixe_models and not migre.startswith("models/"):
+        return f"models/{migre}"
+    if not avec_prefixe_models and migre.startswith("models/"):
+        return migre[7:]
+    return migre
 
 
 class PoolClesAPI:
@@ -975,7 +1097,42 @@ def tester_toutes_cles_api(
     modeles = modeles or {}
     resultats: list[dict] = []
 
-    def _sonder(nom: str, apercu: str, url: str, headers: dict | None = None, cle_id: str = "", slot_id: str = ""):
+    def _extraire_ids_modeles(fournisseur: str, r) -> tuple[set[str] | None, bool]:
+        """Lit le catalogue renvoyé par GET /models (0 token) -> (ids_lower | None, liste_complete)."""
+        json_fn = getattr(r, "json", None)
+        if not callable(json_fn):
+            return (None, False)
+        try:
+            payload = json_fn()
+        except Exception:
+            return (None, False)
+        if not isinstance(payload, dict):
+            return (None, False)
+        if fournisseur in ("groq", "mistral", "openai") and isinstance(payload.get("data"), list):
+            ids = {str(item.get("id") or "").strip().lower() for item in payload["data"] if isinstance(item, dict) and item.get("id")}
+            return (ids, True)
+        if fournisseur == "gemini" and isinstance(payload.get("models"), list):
+            ids = set()
+            for item in payload["models"]:
+                if isinstance(item, dict) and item.get("name"):
+                    nm = str(item["name"]).strip().lower()
+                    ids.add(nm)
+                    if nm.startswith("models/"):
+                        ids.add(nm[7:])
+            complet = not bool(payload.get("nextPageToken"))
+            return (ids, complet)
+        return (None, False)
+
+    def _sonder(
+        nom: str,
+        apercu: str,
+        url: str,
+        headers: dict | None = None,
+        cle_id: str = "",
+        slot_id: str = "",
+        fournisseur: str = "",
+        modele_attendu: str = "",
+    ):
         t0 = time.monotonic()
         try:
             r = getter(url, headers=headers or {}, timeout=timeout)
@@ -984,6 +1141,27 @@ def tester_toutes_cles_api(
             if 200 <= code < 300:
                 if cle_id:
                     POOL_CLES.liberer_cle(cle_id)
+                mod_nu = ""
+                if modele_attendu and fournisseur:
+                    pref_f = f"{fournisseur}/"
+                    mod_nu = modele_attendu[len(pref_f):] if modele_attendu.lower().startswith(pref_f) else modele_attendu
+                if mod_nu and fournisseur in ("groq", "gemini", "mistral", "openai"):
+                    ids, complet = _extraire_ids_modeles(fournisseur, r)
+                    if ids is not None and len(ids) > 0:
+                        if mod_nu.lower() in ids:
+                            resultats.append({
+                                "service": nom, "cle": apercu, "ok": True, "code": code, "ms": ms,
+                                "detail": f"OK (HTTP {code}, {ms} ms) · modèle `{mod_nu}` dispo",
+                            })
+                            return
+                        if complet:
+                            if slot_id:
+                                POOL_CLES.marquer_pause(slot_id, 600.0, f"modèle {mod_nu} absent/retiré")
+                            resultats.append({
+                                "service": nom, "cle": apercu, "ok": False, "code": code, "ms": ms,
+                                "detail": f"Clé OK (HTTP {code}), MAIS modèle `{mod_nu}` introuvable/retiré",
+                            })
+                            return
                 resultats.append({"service": nom, "cle": apercu, "ok": True, "code": code, "ms": ms, "detail": f"OK (HTTP {code}, {ms} ms)"})
             elif code in (401, 403):
                 if slot_id:
@@ -1005,7 +1183,7 @@ def tester_toutes_cles_api(
 
     endpoints = {
         "groq": ("https://api.groq.com/openai/v1/models", lambda k: {"Authorization": f"Bearer {k}"}),
-        "gemini": ("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", lambda k: {"x-goog-api-key": k}),
+        "gemini": ("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100", lambda k: {"x-goog-api-key": k}),
         "openrouter": ("https://openrouter.ai/api/v1/auth/key", lambda k: {"Authorization": f"Bearer {k}"}),
         "mistral": ("https://api.mistral.ai/v1/models", lambda k: {"Authorization": f"Bearer {k}"}),
         "openai": ("https://api.openai.com/v1/models", lambda k: {"Authorization": f"Bearer {k}"}),
@@ -1015,9 +1193,19 @@ def tester_toutes_cles_api(
         if not cles:
             resultats.append({"service": f.capitalize(), "cle": "—", "ok": None, "code": 0, "ms": 0, "detail": "Non configurée"})
             continue
-        mod = str(modeles.get(f) or "").strip().lower()
+        mod_brut = str(modeles.get(f) or "").strip()
+        mod = mod_brut.lower()
         for idx, c in enumerate(cles, 1):
-            _sonder(f"{f.capitalize()} #{idx}", masquer_cle_courte(c), url, mk_h(c), cle_id=f"{f}#{idx}", slot_id=f"{f}#{idx}:{mod}" if mod else "")
+            _sonder(
+                f"{f.capitalize()} #{idx}",
+                masquer_cle_courte(c),
+                url,
+                mk_h(c),
+                cle_id=f"{f}#{idx}",
+                slot_id=f"{f}#{idx}:{mod}" if mod else "",
+                fournisseur=f,
+                modele_attendu=mod_brut,
+            )
 
     ollama_u = str(extras.get("ollama_url") or "").strip().rstrip("/")
     if ollama_u:
@@ -1109,7 +1297,7 @@ def options_memoire_crew(secret_fn, dossier_storage: str = "") -> dict:
             "provider": "google-generativeai",
             "config": {
                 "api_key": gemini_key,
-                "model_name": modele_emb or "text-embedding-004",
+                "model_name": normaliser_modele_embedder_google(modele_emb, avec_prefixe_models=False),
             },
         }
     elif ollama_url:
@@ -2817,7 +3005,10 @@ def _config_embedder_rag(secret_fn) -> dict | None:
     if openai_key:
         return {"embedder": {"provider": "openai", "config": {"model": "text-embedding-3-small", "api_key": openai_key}}}
     if gemini_key:
-        return {"embedder": {"provider": "google", "config": {"model": "models/text-embedding-004", "api_key": gemini_key}}}
+        modele_emb_g = normaliser_modele_embedder_google(
+            str(secret_fn("MODEL_EMBEDDER", "") or "").strip(), avec_prefixe_models=True
+        )
+        return {"embedder": {"provider": "google", "config": {"model": modele_emb_g, "api_key": gemini_key}}}
     if ollama_url:
         return {"embedder": {"provider": "ollama", "config": {"model": "nomic-embed-text", "base_url": ollama_url.rstrip("/")}}}
     return None
