@@ -1,0 +1,56 @@
+"""Worker propriétaire : exécute uniquement les demandes de montage de la file privée."""
+import json
+import os
+from pathlib import Path
+import time
+from liaison_video import appeler
+
+
+def main():
+    if not os.environ.get('VIDEO_QUEUE_URL') or not os.environ.get('VIDEO_QUEUE_TOKEN'):
+        raise SystemExit('Configurer VIDEO_QUEUE_URL et VIDEO_QUEUE_TOKEN avant le lancement.')
+    os.environ['DESACTIVER_BOT_TELEGRAM'] = 'oui'
+    os.environ['VIDEO_EXECUTION_LOCALE'] = 'oui'
+    os.environ.setdefault('AGENCE_DOSSIER_VIDEOS', str(Path('sorties_videos').resolve()))
+    from bot_telegram import _charger_secrets_toml, _installer_shim_streamlit_si_besoin
+    _installer_shim_streamlit_si_besoin(_charger_secrets_toml())
+    import app
+    dossier = Path('resultats_worker')
+    dossier.mkdir(exist_ok=True)
+    print('Worker prêt. Ctrl+C pour arrêter. Les fichiers restent sur ce PC.')
+    while True:
+        # Résultat journalisé AVANT envoi ; après panne réseau, on renvoie sans refaire le montage.
+        try:
+            for f in dossier.glob('*.json'):
+                appeler('/complete', json.loads(f.read_text(encoding='utf-8')))
+                f.unlink()
+            job = appeler('/claim', {})
+        except Exception:
+            print('File inaccessible ou résultat non acquitté ; nouvelle tentative dans 30 s.')
+            time.sleep(30)
+            continue
+        if not job:
+            time.sleep(15)
+            continue
+        ident = job['id']
+        if len(ident) != 32 or any(c not in '0123456789abcdef' for c in ident):
+            raise RuntimeError('Identifiant de tâche invalide')
+        # Journal de prise : une interruption pendant le rendu exige une vérification manuelle.
+        prise = dossier / (ident + '.en_cours')
+        prise.write_text(json.dumps(job), encoding='utf-8')
+        try:
+            resultat = str(app.lancer_montage_video(job['demande']))
+            echec = False
+        except Exception:
+            resultat = 'Échec du montage sur le PC ; vérifier les fichiers sources et la configuration locale.'
+            echec = True
+        data = dict(id=ident, bail=job['bail'], resultat=resultat[:100000], echec=echec)
+        cible = dossier / (ident + '.json')
+        temporaire = cible.with_suffix('.tmp')
+        temporaire.write_text(json.dumps(data), encoding='utf-8')
+        temporaire.replace(cible)
+        prise.unlink()
+
+
+if __name__ == '__main__':
+    main()

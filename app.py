@@ -5403,6 +5403,14 @@ def lancer_pack_marketing(offre, suivi=None):
 
 def lancer_montage_video(demande, suivi=None):
     """Module 3 du guide PDF : Agent Monteur Vidéo (pipeline 5 étapes FFmpeg/Whisper/silences/crop/logo+musique) + memory=True."""
+    if secret("VIDEO_QUEUE_URL", "").strip() and os.environ.get("VIDEO_EXECUTION_LOCALE") != "oui":
+        import liaison_video
+        for cle in ("VIDEO_QUEUE_URL", "VIDEO_QUEUE_TOKEN"):
+            os.environ[cle] = secret(cle, "").strip()
+        job = liaison_video.soumettre(str(demande))
+        return (f"Montage envoyé au PC : {job['id']} (en attente du worker). "
+                "Aucune vidéo encore créée. Les fichiers sources doivent être disponibles sur le PC. "
+                "Les résultats restent locaux tant que le stockage en ligne n'est pas configuré.")
     mem_ctx = _bloc_memoire_agents(demande)
     options = {"step_callback": suivi[0], "task_callback": suivi[1]} if suivi else {}
 
