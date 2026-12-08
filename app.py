@@ -502,6 +502,37 @@ def send_telegram_video(chemin, legende=""):
         return False, _masquer(e)
 
 
+_APERCUS_TELEGRAM = {}
+_APERCUS_TELEGRAM_LOCK = threading.Lock()
+
+
+def _livrer_apercu_video(chemin):
+    """Livre le vrai fichier, jamais du code ni un lien GitHub. Pas de publication."""
+    if not os.path.isfile(chemin):
+        return "Aucune vidéo réelle créée : fichier introuvable."
+    stat = os.stat(chemin)
+    if not stat.st_size:
+        return "Aucune vidéo réelle créée : fichier vide."
+    if stat.st_size > 49_000_000:
+        return "Vidéo créée mais trop volumineuse pour cet envoi Telegram (49 Mo maximum). Aucun lien GitHub utilisé."
+    signature = (os.path.realpath(chemin), stat.st_size, stat.st_mtime_ns)
+    with _APERCUS_TELEGRAM_LOCK:
+        if signature in _APERCUS_TELEGRAM:
+            return _APERCUS_TELEGRAM[signature]
+        legende = "🎬 Aperçu du Monteur — NON PUBLIÉ. Regarde le fichier et indique tes corrections avant toute proposition de publication."
+        ok, _ = send_telegram_video(chemin, legende)
+        etat = "Aperçu vidéo envoyé directement dans Telegram, sans publication."
+        if not ok:
+            ok, _ = send_telegram_document(chemin, legende)
+            etat = "MP4 envoyé en pièce jointe Telegram, sans publication."
+        if not ok:
+            return "Vidéo créée, mais envoi Telegram échoué. Aucun aperçu livré ; vérifier la configuration Telegram."
+        if len(_APERCUS_TELEGRAM) >= 128:
+            _APERCUS_TELEGRAM.pop(next(iter(_APERCUS_TELEGRAM)))
+        _APERCUS_TELEGRAM[signature] = etat
+        return etat
+
+
 # =====================================================
 # CRÉATION DE VIDÉO VERTICALE (9:16) AVEC MOVIEPY
 # =====================================================
@@ -2825,7 +2856,8 @@ def demander_outil_manquant(outil: str) -> str:
 def creer_video(texte: str, nom: str = "video", voix_off: bool = False) -> str:
     """Crée une vidéo verticale 9:16 (reel/short/TikTok). 'texte' = une phrase par ligne, une ligne par scène (12 max). Si voix_off est vrai, une voix lit chaque phrase. Retourne le chemin du fichier mp4."""
     try:
-        return fabriquer_video(texte, nom, voix=voix_off)
+        chemin = fabriquer_video(texte, nom, voix=voix_off)
+        return f"Vidéo : {chemin}\n{_livrer_apercu_video(chemin)}"
     except Exception as e:
         return f"Échec de création de la vidéo : {e}"
 
@@ -2888,8 +2920,7 @@ def creer_video_et_ebook(titre: str, auteur: str, texte: str, couleur: str = "#5
         lignes.append(f"Échec de l'ebook : {e}")
     try:
         chemin_video, avert = fabriquer_video_livre(titre, auteur, texte, couleur, voix_off, int(pages_max))
-        ok, detail = send_telegram_video(chemin_video, f"🎬 {titre}")
-        etat = "envoyée sur Telegram" if ok else f"non envoyée sur Telegram ({detail})"
+        etat = _livrer_apercu_video(chemin_video)
         lignes.append(f"Vidéo du livre : {chemin_video} ({etat})")
         lignes += [f"Avertissement vidéo : {a}" for a in avert]
     except Exception as e:
@@ -4306,7 +4337,7 @@ def couper_silences_outil(chemin_video: str, seuil_db: int = -35, duree_min: flo
     """Supprime automatiquement les silences d'une vidéo avec auto-editor (si installé) ou FFmpeg silencedetect."""
     try:
         sortie = ma.couper_silences_video(chemin_video, int(seuil_db), float(duree_min), DOSSIER_VIDEOS)
-        return f"Vidéo sans silences créée : {sortie}"
+        return f"Vidéo sans silences créée : {sortie}\n{_livrer_apercu_video(sortie)}"
     except Exception as e:
         return f"Erreur coupe silences : {_masquer(e)}"
 
@@ -4316,7 +4347,7 @@ def incruster_sous_titres_outil(chemin_video: str, chemin_srt: str) -> str:
     """Incruste (burn-in) un fichier de sous-titres .srt dans une vidéo MP4 via FFmpeg."""
     try:
         sortie = ma.ajouter_sous_titres_video(chemin_video, chemin_srt, DOSSIER_VIDEOS)
-        return f"Vidéo sous-titrée créée : {sortie}"
+        return f"Vidéo sous-titrée créée : {sortie}\n{_livrer_apercu_video(sortie)}"
     except Exception as e:
         return f"Erreur incrustation sous-titres : {_masquer(e)}"
 
@@ -4326,7 +4357,7 @@ def recadrer_video_outil(chemin_video: str, format_cible: str = "9:16") -> str:
     """Recadre et redimensionne une vidéo en 9:16 (TikTok/Shorts/Reels 1080x1920), 16:9 (YouTube 1920x1080) ou 1:1 (1080x1080)."""
     try:
         sortie = ma.recadrer_video_format(chemin_video, format_cible, DOSSIER_VIDEOS)
-        return f"Vidéo recadrée ({format_cible}) : {sortie}"
+        return f"Vidéo recadrée ({format_cible}) : {sortie}\n{_livrer_apercu_video(sortie)}"
     except Exception as e:
         return f"Erreur recadrage : {_masquer(e)}"
 
@@ -4344,7 +4375,7 @@ def finaliser_video_logo_musique_outil(
         sortie = ma.ajouter_logo_musique_video(
             chemin_video, chemin_logo, chemin_musique, float(volume_musique), position_logo, DOSSIER_VIDEOS
         )
-        return f"Vidéo finalisée : {sortie}"
+        return f"Vidéo finalisée : {sortie}\n{_livrer_apercu_video(sortie)}"
     except Exception as e:
         return f"Erreur finalisation vidéo : {_masquer(e)}"
 
@@ -4989,13 +5020,17 @@ def creer_tous_agents():
             "3) incruster les sous-titres ; 4) recadrer en 9:16 et/ou 16:9 ; 5) ajouter musique dosée + logo et exporter en MP4. "
             "Tu sais aussi créer une vidéo verticale de zéro avec voix off et une miniature YouTube 1280x720. "
             "Note : sur Streamlit Cloud (CPU limité), préviens le patron qu'un VPS est conseillé pour les très longues vidéos. "
+            "Livraison obligatoire : un vrai fichier MP4 envoyé directement sur Telegram par les outils vidéo. "
+            "Ne remplace jamais une vidéo par du code, un script, un storyboard ou un lien GitHub. "
+            "N'utilise pas GitHub comme hébergement vidéo. Si le rendu échoue, annonce l'échec clairement. "
+            "Un aperçu n'autorise aucune publication ; attendre une proposition puis la validation du patron. "
             f"{REGLE_STRICTE}"
         ),
         llm=_llm_agent("groq", 0.2),
         verbose=True,
         tools=[
             *OUTILS_MONTEUR, creer_video, creer_video_et_ebook, proposer_publication,
-            consulter_fiche_outil, demander_outil_manquant, *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
+            consulter_fiche_outil, demander_outil_manquant, *OUTILS_MEMOIRE,
         ],
     )
     codeur = Agent(
@@ -5445,14 +5480,8 @@ def lancer_montage_video(demande, suivi=None):
         from travaux_video import apercus_du_resultat
         medias = apercus_du_resultat(str(resultat), [DOSSIER_VIDEOS])
         for media in medias:
-            ok, _ = send_telegram_video(
-                media['chemin'],
-                "🎬 Aperçu du Monteur — non publié.\n"
-                "Regarde la vidéo et demande tes corrections. "
-                "Toute publication nécessite une proposition et ton accord explicite.",
-            )
-            if not ok:
-                resultat = str(resultat) + "\n⚠️ Aperçu Telegram non envoyé ; le fichier reste local."
+            etat = _livrer_apercu_video(media['chemin'])
+            resultat = str(resultat) + "\n" + etat
     except Exception:
         resultat = str(resultat) + "\n⚠️ Impossible d'envoyer l'aperçu Telegram ; montage conservé."
     return resultat
@@ -6628,6 +6657,7 @@ async def aide_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Tu peux juste me parler librement sans commande !",
         "",
         "Petits raccourcis utiles :",
+        "• /monteur <demande> — créer/monter et recevoir le vrai fichier dans Telegram, sans GitHub",
         "• /travaux — médias locaux du Monteur ; /voir IDENTIFIANT pour recevoir ; /dernier pour le plus récent",
         "• /fichier (ou /envoyer) — répondre à une photo, vidéo ou un document ; ajouter une consigne pour les agents",
         "• /reset (ou /nouveau) — repartir sur une conversation neuve",
@@ -7119,6 +7149,26 @@ async def handle_video_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _traiter_entree_telegram(update, context, _enrichir_avec_reponse(msg, texte), entree_vocale=True)
 
 
+async def monteur_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update):
+        return
+    if not est_chat_proprietaire(update.effective_chat.id):
+        return
+    demande = " ".join(getattr(context, "args", None) or []).strip()
+    if not demande:
+        await update.effective_message.reply_text(
+            "Utilisation : /monteur Crée une courte vidéo sur mon produit. "
+            "Les rendus accessibles sont envoyés dans Telegram, sans publication. /travaux pour les retrouver."
+        )
+        return
+    await update.effective_message.reply_text("🎬 Demande transmise au Monteur. Je n'annoncerai pas un rendu avant sa création.")
+    try:
+        resultat = await asyncio.to_thread(lancer_montage_video, demande)
+    except Exception as e:
+        resultat = "Montage impossible : " + expliquer_erreur(e)
+    await _envoyer_long_telegram(update.effective_message, str(resultat))
+
+
 async def travaux_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Liste et livre les médias locaux sans LLM ni chemin fourni par l'utilisateur."""
     if not await verifier(update):
@@ -7437,6 +7487,7 @@ def construire_application():
     for nom, fonction in (
         ("start", start), ("aide", aide_cmd), ("help", aide_cmd),
         ("fichier", fichier_cmd), ("envoyer", fichier_cmd),
+        ("monteur", monteur_cmd),
         ("travaux", travaux_cmd), ("voir", travaux_cmd), ("dernier", travaux_cmd),
         ("reset", reset_cmd), ("nouveau", reset_cmd), ("oublier", reset_cmd),
         ("voix", voix_cmd), ("id", id_cmd),
