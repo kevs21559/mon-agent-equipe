@@ -5439,7 +5439,23 @@ def lancer_montage_video(demande, suivi=None):
             forcer_sans_memoire=forcer_sans_mem,
         )
 
-    return _executer_crew_robuste(_run)
+    resultat = _executer_crew_robuste(_run)
+    # Aperçu uniquement : aucune proposition/validation de publication créée ici.
+    try:
+        from travaux_video import apercus_du_resultat
+        medias = apercus_du_resultat(str(resultat), [DOSSIER_VIDEOS])
+        for media in medias:
+            ok, _ = send_telegram_video(
+                media['chemin'],
+                "🎬 Aperçu du Monteur — non publié.\n"
+                "Regarde la vidéo et demande tes corrections. "
+                "Toute publication nécessite une proposition et ton accord explicite.",
+            )
+            if not ok:
+                resultat = str(resultat) + "\n⚠️ Aperçu Telegram non envoyé ; le fichier reste local."
+    except Exception:
+        resultat = str(resultat) + "\n⚠️ Impossible d'envoyer l'aperçu Telegram ; montage conservé."
+    return resultat
 
 
 def lancer_projet_codeur(demande, suivi=None):

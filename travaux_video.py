@@ -32,3 +32,13 @@ def lister_travaux(dossiers, maximum=30):
         except OSError:
             continue
     return sorted(travaux, key=lambda t: (t['date'], t['id']), reverse=True)[:maximum]
+
+
+def apercus_du_resultat(resultat, dossiers):
+    """Seulement les MP4 cités par le résultat, disponibles localement et envoyables.
+
+    Ne devine jamais un fichier à partir du seul dernier média du dossier.
+    """
+    return [t for t in lister_travaux(dossiers, maximum=100)
+            if t['extension'] == '.mp4' and t['chemin'] in resultat
+            and t['taille'] <= 49_000_000][:3]
