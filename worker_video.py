@@ -47,8 +47,15 @@ def main():
         try:
             resultat = str(app.lancer_montage_video(job['demande']))
             echec = False
-        except Exception:
-            resultat = 'Échec du montage sur le PC ; vérifier les fichiers sources et la configuration locale.'
+        except Exception as erreur:
+            # Diagnostic local uniquement, masqué par le même filtre que l'application.
+            # Ne pas transmettre les détails des fournisseurs ni les secrets dans la file.
+            try:
+                detail = app._masquer(str(erreur))[:1500]
+            except Exception:
+                detail = "Détail indisponible ; vérifier la configuration de l'application."
+            print(f"Échec montage {ident} ({type(erreur).__name__}) : {detail}", flush=True)
+            resultat = 'Échec du montage sur le PC ; consulter le journal local demarrage.log pour le diagnostic.'
             echec = True
         data = dict(id=ident, bail=job['bail'], resultat=resultat[:100000], echec=echec)
         cible = dossier / (ident + '.json')
