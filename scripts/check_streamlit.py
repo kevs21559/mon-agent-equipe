@@ -48,14 +48,31 @@ def sonder(url, ouvrir=None):
     try:
         with ouvrir(requete, timeout=20) as rep:
             code = rep.status
-            contenu = rep.read(4096).strip().lower()
+            contenu = rep.read(65536).strip().lower()
             type_contenu = rep.headers.get('Content-Type', '').lower()
             finale = urlsplit(rep.geturl() if hasattr(rep, 'geturl') else url)
         cible = urlsplit(url)
         endpoint_final = finale.hostname == cible.hostname and finale.path == cible.path
         sain = (code == 200 and contenu == b'ok' and endpoint_final
                 and any(t in type_contenu for t in ('text/plain', 'text/html')))
-        return sain, f'HTTP {code}, réponse santé ' + ('valide' if sain else 'non reconnue')
+        if sain:
+            return True, f'HTTP {code}, réponse santé valide'
+        # Ne journaliser aucun corps, titre, URL finale, cookie ou paramètre de session.
+        if any(m in contenu for m in (b'zzz', b'has gone to sleep', b'app is sleeping', b'wake up', b'wake this app', b'back up')):
+            categorie = 'page de veille/réveil probable'
+        elif any(m in contenu for m in (b'sign in', b'log in', b'login', b'access denied', b'permission denied')):
+            categorie = 'page de connexion/refus probable'
+        elif b'<html' in contenu or b'<!doctype html' in contenu:
+            categorie = 'page HTML, pas une réponse de santé'
+        elif contenu == b'ok':
+            categorie = 'corps ok mais route finale ou Content-Type différent'
+        elif not contenu:
+            categorie = 'réponse vide'
+        else:
+            categorie = 'corps différent de ok'
+        emplacement = 'hôte attendu' if finale.hostname == cible.hostname else 'autre hôte autorisé'
+        chemin = 'chemin attendu' if finale.path == cible.path else 'chemin modifié'
+        return False, f'HTTP {code}, {categorie} ({emplacement}, {chemin})'
     except HTTPError as erreur:
         return False, f'HTTP {erreur.code} (redirection, refus ou erreur serveur)'
     except (URLError, TimeoutError, OSError):
@@ -77,6 +94,9 @@ def verifier(url, essais=4, pause=15, ouvrir=None, dormir=time.sleep, journal=pr
         if index + 1 < essais:
             dormir(pause)
     journal('Échec : santé Streamlit non confirmée. Ouvrir l’application et consulter les journaux Cloud.')
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        # Message construit exclusivement avec des catégories statiques, sans contenu distant.
+        journal('::error title=Santé Streamlit non confirmée::' + etat)
     return False
 
 

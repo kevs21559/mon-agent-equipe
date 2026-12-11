@@ -19,6 +19,16 @@ class Reponse:
 
 
 class TestSonde(unittest.TestCase):
+    def test_diagnostic_sans_contenu_prive(self):
+        for corps, attendu in ((b'<html>Wake up! secret=ne-pas-afficher</html>', 'veille'),
+                                (b'<html>Sign in secret=ne-pas-afficher</html>', 'connexion'),
+                                (b'<!doctype html><body>ne-pas-afficher</body>', 'page HTML'),
+                                (b'', 'vide'), (b'ne-pas-afficher', 'différent')):
+            ok, etat = sonde.sonder('https://exemple.com', ouvrir=lambda *a, **k: Reponse(corps))
+            self.assertFalse(ok)
+            self.assertIn(attendu, etat)
+            self.assertNotIn('ne-pas-afficher', etat)
+
     def test_url(self):
         self.assertEqual(sonde.normaliser_url(' https://exemple.streamlit.app/ '), 'https://exemple.streamlit.app')
         for valeur in ('', 'http://exemple.com', 'https://cle@exemple.com', 'https://exemple.com/path', 'https://exemple.com/?token=x'):
