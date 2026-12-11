@@ -2961,6 +2961,41 @@ def creer_video_et_ebook(titre: str, auteur: str, texte: str, couleur: str = "#5
     return "\n".join(lignes)
 
 
+@tool("Boutique privee consulter produits")
+def boutique_consulter_outil(identifiant: str = "") -> str:
+    """Consulte les vrais produits et brouillons de notre boutique indépendante (pas Chariow). Aucun appel si non configurée."""
+    try:
+        from boutique.client import appeler
+        return json.dumps(appeler(secret, ident=identifiant), ensure_ascii=False)
+    except Exception as e:
+        return f"Boutique indépendante indisponible : {_masquer(e)}"
+
+
+@tool("Boutique privee preparer produit")
+def boutique_preparer_outil(titre: str, description: str, prix_mineur: int, devise: str = "MGA", type_produit: str = "pdf") -> str:
+    """Crée un BROUILLON dans notre boutique indépendante, jamais dans Chariow. Prix entier en unité mineure (1000 XOF=1000 FCFA ; 1000 EUR=10 euros). Types : pdf, video, formation, logiciel. Aucune publication, paiement ni livraison. Utiliser uniquement sur demande du propriétaire ; ne pas réessayer après délai réseau sans consulter d'abord."""
+    try:
+        from boutique.client import appeler
+        return json.dumps(appeler(secret, 'POST', data=dict(titre=titre, description=description, prix_mineur=prix_mineur,
+                          devise=devise, type=type_produit)), ensure_ascii=False)
+    except Exception as e:
+        return f"Préparation non confirmée : {_masquer(e)}. Consulter les produits avant toute nouvelle tentative."
+
+
+@tool("Boutique privee modifier brouillon")
+def boutique_modifier_outil(identifiant: str, revision: int, titre: str, description: str, prix_mineur: int, devise: str = "MGA", type_produit: str = "pdf") -> str:
+    """Modifie uniquement un brouillon de notre boutique indépendante, avec sa révision actuelle issue de la consultation. Fournir tous les champs ; prix entier en unité mineure. Produit publié non modifiable par l'agent ; le propriétaire doit d'abord le dépublier. Aucun paiement ni publication."""
+    try:
+        from boutique.client import appeler
+        return json.dumps(appeler(secret, 'PUT', ident=identifiant, data=dict(revision=revision, titre=titre,
+                          description=description, prix_mineur=prix_mineur, devise=devise, type=type_produit)), ensure_ascii=False)
+    except Exception as e:
+        return f"Modification non confirmée : {_masquer(e)}. Relire le produit avant de réessayer."
+
+
+OUTILS_BOUTIQUE_PRIVEE = [boutique_consulter_outil, boutique_preparer_outil, boutique_modifier_outil]
+
+
 @tool("Chariow boutique")
 def chariow_boutique_outil(details: str = "") -> str:
     """Donne les informations réelles de la boutique Chariow du patron : nom, adresse (URL), statut, nombre de clients."""
@@ -5031,6 +5066,7 @@ def creer_tous_agents():
         llm=_llm_agent("groq", 0.2),
         verbose=True,
         tools=[
+            *OUTILS_BOUTIQUE_PRIVEE,
             rechercher_web_outil, lire_page_outil, *OUTILS_SITE_SEARCH, *OUTILS_KEYWORD_PLANNER,
             consulter_fiche_outil, chariow_produits_outil, chariow_boutique_outil,
             *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
@@ -5053,6 +5089,7 @@ def creer_tous_agents():
         llm=_llm_agent("groq", 0.2),
         verbose=True,
         tools=[
+            *OUTILS_BOUTIQUE_PRIVEE,
             *OUTILS_VENTE, *OUTILS_SITE_SEARCH, consulter_fiche_outil, chariow_ventes_outil, chariow_produits_outil,
             chariow_boutique_outil, demander_outil_manquant, *OUTILS_MEMOIRE, *OUTILS_GITHUB_LECTURE,
         ],
