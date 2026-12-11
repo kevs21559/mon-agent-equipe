@@ -59,3 +59,10 @@ distinctes. Voir [le guide](docs/boutique_independante.md).
 
 **Paiements, commandes clients et livraison numérique non activés.** Le catalogue
 n'est pas une boutique de vente complète et ne remplace pas encore Chariow.
+
+### Papi Mobile Money sur place (sandbox)
+
+Formulaire local MVola/Airtel/Orange sans redirection, commandes SQLite et notifications
+signées, désactivé par défaut. Paiements réels et livraison non activés. Le mode test
+requiert impérativement une **clé d'application Papi sandbox**, pas une clé de production.
+Voir [configuration Papi et hébergement Python/Docker](docs/papi_hebergement.md).

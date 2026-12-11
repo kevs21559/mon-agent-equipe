@@ -1,4 +1,4 @@
-"""Catalogue numérique et API privée. Aucun paiement ni téléchargement activé."""
+"""Boutique Python et API privée ; Papi sandbox optionnel, aucune vente réelle."""
 import argparse
 from datetime import datetime, timezone
 import hmac
@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 import uuid
@@ -99,10 +101,25 @@ class Catalogue:
         return self.lire(ident, True)
 
 
-def creer_serveur(hote, port, fichier_db, token_admin, token_agents):
+def creer_serveur(hote, port, fichier_db, token_admin, token_agents, papi=None):
     if min(len(token_admin), len(token_agents)) < 32 or hmac.compare_digest(token_admin, token_agents):
         raise ValueError('Deux clés différentes de 32 caractères minimum sont requises')
     catalogue = Catalogue(fichier_db)
+    from boutique.papi import Commandes, Refus, Indisponible
+    commandes = Commandes(catalogue, papi)
+    limites, verrou_limites = {}, threading.Lock()
+
+    def autoriser_creation(ip):
+        minute = int(time.time() // 60)
+        with verrou_limites:
+            if len(limites) > 10000:
+                for cle in list(limites):
+                    if limites[cle][0] != minute: del limites[cle]
+                if len(limites) > 10000: return False
+            precedent, nombre = limites.get(ip, (minute, 0))
+            nombre = nombre + 1 if precedent == minute else 1
+            limites[ip] = (minute, nombre)
+            return nombre <= 10
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
@@ -129,7 +146,51 @@ def creer_serveur(hote, port, fichier_db, token_admin, token_agents):
                 self.envoyer(200, (STATIC / nom).read_bytes(), mime)
                 return
             if self.command == 'GET' and route == '/health':
-                self.envoyer(200, {'ok': True, 'paiements_actifs': False})
+                self.envoyer(200, {'ok': True, 'paiements_actifs': False, 'papi_sandbox': commandes.papi.actif})
+                return
+            if route == '/api/papi/notification' or route == '/api/commandes' or route.startswith('/api/commandes/'):
+                try:
+                    data, brut = {}, b''
+                    if self.command == 'POST':
+                        longueur = int(self.headers.get('Content-Length', '0'))
+                        if not 0 < longueur <= 20000: raise ValueError('Taille invalide')
+                        brut = self.rfile.read(longueur)
+                        if route != '/api/papi/notification':
+                            origine = self.headers.get('Origin')
+                            if origine and urlsplit(origine).netloc != self.headers.get('Host'):
+                                raise Refus('Origine refusée')
+                            data = json.loads(brut)
+                            if not isinstance(data, dict): raise ValueError('Objet requis')
+                    if route == '/api/papi/notification' and self.command == 'POST':
+                        rep = commandes.notification(brut, self.headers.get('X-Papi-Signature', ''))
+                    elif route == '/api/commandes' and self.command == 'POST':
+                        if not autoriser_creation(self.client_address[0]):
+                            self.envoyer(429, {'erreur': 'Trop de tentatives ; patienter une minute'}); return
+                        if set(data) != {'produit'}: raise ValueError('Produit requis, montant calculé côté serveur')
+                        rep = commandes.creer(data['produit'])
+                    else:
+                        morceaux = route.strip('/').split('/')
+                        if len(morceaux) not in (3, 4) or not re.fullmatch('[a-f0-9]{32}', morceaux[2]):
+                            self.envoyer(404, {'erreur': 'Route absente'}); return
+                        ident = morceaux[2]
+                        jeton = self.headers.get('X-Commande-Token', '')
+                        if self.command == 'GET' and len(morceaux) == 3:
+                            rep = commandes.statut(ident, jeton)
+                        elif self.command == 'POST' and len(morceaux) == 4 and morceaux[3] == 'payer':
+                            rep = commandes.payer(ident, jeton, data)
+                        else:
+                            self.envoyer(405, {'erreur': 'Méthode non autorisée'}); return
+                    self.envoyer(200, {'data': rep})
+                except Refus:
+                    self.envoyer(403, {'erreur': 'Accès, signature ou données de paiement incompatibles'})
+                except LookupError:
+                    self.envoyer(404, {'erreur': 'Produit indisponible'})
+                except (ValueError, TypeError, KeyError):
+                    self.envoyer(400, {'erreur': 'Données invalides : test MGA et téléphones sandbox uniquement'})
+                except Indisponible:
+                    self.envoyer(503, {'erreur': 'Papi test indisponible : ne pas relancer le débit ; consulter le statut'})
+                except Exception:
+                    self.envoyer(500, {'erreur': 'Erreur interne : aucun paiement confirmé'})
                 return
             prive = route.startswith('/api/prive/')
             admin = agents = False
@@ -152,7 +213,7 @@ def creer_serveur(hote, port, fichier_db, token_admin, token_agents):
             try:
                 if self.command == 'GET' and len(segments) <= 1:
                     self.envoyer(200, {'data': catalogue.lire(ident, prive) if ident else catalogue.lister(prive),
-                                       'paiements_actifs': False})
+                                       'paiements_actifs': False, 'papi_sandbox': commandes.papi.actif})
                     return
                 if not prive:
                     self.envoyer(405, {'erreur': 'Lecture seule'})
@@ -173,7 +234,7 @@ def creer_serveur(hote, port, fichier_db, token_admin, token_agents):
                 else:
                     self.envoyer(405, {'erreur': 'Opération non autorisée'})
                     return
-                self.envoyer(200, {'data': resultat, 'paiements_actifs': False})
+                self.envoyer(200, {'data': resultat, 'paiements_actifs': False, 'papi_sandbox': commandes.papi.actif})
             except LookupError:
                 self.envoyer(404, {'erreur': 'Produit introuvable'})
             except FileExistsError as e:
@@ -201,7 +262,7 @@ def main():
     p.add_argument('--db', default='boutique.db')
     a = p.parse_args()
     serveur = creer_serveur(a.host, a.port, a.db, os.environ.get('BOUTIQUE_ADMIN_TOKEN', ''), os.environ.get('BOUTIQUE_AGENT_TOKEN', ''))
-    print('Catalogue prêt. Administration /admin. Paiements et téléchargements désactivés.', flush=True)
+    print('Catalogue prêt. Administration /admin. Paiements réels et téléchargements désactivés ; sandbox optionnel.', flush=True)
     serveur.serve_forever()
 
 

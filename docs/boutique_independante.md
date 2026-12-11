@@ -90,3 +90,11 @@ idempotence des événements, stockage privé et liens temporaires, suivi des co
 remboursements, CGV, confidentialité et mentions légales. Ne jamais livrer sur la seule
 base d'un écran « paiement réussi ». Les agents ne doivent pas recevoir les secrets
 prestataire ni disposer des permissions de retrait.
+
+## Ajout Papi sandbox
+
+Une intégration optionnelle de test sur place est maintenant disponible, décrite dans
+[papi_hebergement.md](papi_hebergement.md). Les paiements **réels** et les téléchargements
+restent désactivés. Les sections ci-dessus décrivent le catalogue par défaut, sans Papi
+configuré. Les unités MGA suivent désormais le montant entier attendu par Papi et sont
+affichées sans fraction dans le catalogue.
