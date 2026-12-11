@@ -28,3 +28,16 @@ UptimeRobot/cron-job.org sont optionnels : surveiller la même route /_stcore/he
 avec contrôle du contenu `ok` si le service le propose. Une surveillance par statut
 HTTP seul peut accepter une page HTML intermédiaire. Inutile de multiplier les pings
 pour tenter de contourner les politiques de veille.
+
+
+## Redirections Streamlit légitimes
+
+La sonde accepte désormais les redirections HTTPS vers le même hôte et, pour une
+application *.streamlit.app, les domaines officiels *.streamlit.app / *.streamlit.io.
+Cinq redirections maximum et cookies partagés entre la page et la route santé.
+HTTP, identifiants dans l'URL, ports non standards et domaines tiers sont refusés.
+Une redirection seule ne constitue jamais un succès : il faut revenir sur l'hôte et
+le chemin sondés, avec HTTP 200 et le corps exact `ok` (espaces autour tolérés).
+Content-Type text/plain ou text/html accepté, car seul le corps exact fait foi ; une
+page HTML de veille/connexion ne satisfait pas ce contrôle. Aucune URL de redirection
+ni cookie ni paramètre de session n'est journalisé.

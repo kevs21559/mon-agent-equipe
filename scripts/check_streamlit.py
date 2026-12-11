@@ -1,15 +1,35 @@
 """Sonde HTTP Streamlit : vérifie le service web, pas Telegram ni les tâches des agents."""
 import os
+from http.cookiejar import CookieJar
 import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 
-class RedirectionInterdite(HTTPRedirectHandler):
+class RedirectionsStreamlit(HTTPRedirectHandler):
+    max_redirections = 5
+    max_repeats = 2
+
+    def __init__(self, origine):
+        self.hote = urlsplit(origine).hostname
+        self.cloud = self.hote.endswith('.streamlit.app')
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+        cible = urlsplit(newurl)
+        hote = cible.hostname or ''
+        officiel = self.cloud and (hote in ('streamlit.app', 'streamlit.io')
+                                    or hote.endswith(('.streamlit.app', '.streamlit.io')))
+        if (cible.scheme != 'https' or cible.username or cible.password
+                or cible.port not in (None, 443) or not (hote == self.hote or officiel)):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def creer_ouvreur(base):
+    # Réutilisé entre page principale et santé : conserve les cookies de bootstrap.
+    return build_opener(HTTPCookieProcessor(CookieJar()), RedirectionsStreamlit(base)).open
 
 
 def normaliser_url(valeur):
@@ -22,7 +42,7 @@ def normaliser_url(valeur):
 
 
 def sonder(url, ouvrir=None):
-    ouvrir = ouvrir or build_opener(RedirectionInterdite()).open
+    ouvrir = ouvrir or creer_ouvreur(url)
     requete = Request(url, headers={'User-Agent': 'AgenceStreamlitHealth/1.0',
                                     'Accept': 'text/plain', 'Cache-Control': 'no-cache'})
     try:
@@ -30,7 +50,11 @@ def sonder(url, ouvrir=None):
             code = rep.status
             contenu = rep.read(4096).strip().lower()
             type_contenu = rep.headers.get('Content-Type', '').lower()
-        sain = code == 200 and contenu == b'ok' and 'text/plain' in type_contenu
+            finale = urlsplit(rep.geturl() if hasattr(rep, 'geturl') else url)
+        cible = urlsplit(url)
+        endpoint_final = finale.hostname == cible.hostname and finale.path == cible.path
+        sain = (code == 200 and contenu == b'ok' and endpoint_final
+                and any(t in type_contenu for t in ('text/plain', 'text/html')))
         return sain, f'HTTP {code}, réponse santé ' + ('valide' if sain else 'non reconnue')
     except HTTPError as erreur:
         return False, f'HTTP {erreur.code} (redirection, refus ou erreur serveur)'
@@ -40,6 +64,7 @@ def sonder(url, ouvrir=None):
 
 def verifier(url, essais=4, pause=15, ouvrir=None, dormir=time.sleep, journal=print):
     base = normaliser_url(url)
+    ouvrir = ouvrir or creer_ouvreur(base)
     # Sollicitation simple ; ne clique pas le bouton de réveil et ne contourne aucune protection.
     _, etat_page = sonder(base + '/', ouvrir=ouvrir)
     journal('Page principale : ' + etat_page + ' (informatif seulement)')

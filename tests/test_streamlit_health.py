@@ -26,7 +26,7 @@ class TestSonde(unittest.TestCase):
 
     def test_faux_succes_refuses(self):
         for rep in (Reponse(b'<html>Sleeping</html>', type_contenu='text/html'), Reponse(b'ok', 503),
-                    Reponse(b'login'), Reponse(b'ok', type_contenu='text/html')):
+                    Reponse(b'login'), Reponse(b'ok', type_contenu='application/json')):
             self.assertFalse(sonde.sonder('https://exemple.com', ouvrir=lambda *a, **k: rep)[0])
         self.assertTrue(sonde.sonder('https://exemple.com', ouvrir=lambda *a, **k: Reponse(b' ok\n'))[0])
 
@@ -34,7 +34,27 @@ class TestSonde(unittest.TestCase):
         for erreur in (HTTPError('https://exemple.com', 303, '', {}, None), URLError('réseau'), TimeoutError()):
             def ouvrir(*a, **k): raise erreur
             self.assertFalse(sonde.sonder('https://exemple.com', ouvrir=ouvrir)[0])
-        self.assertIsNone(sonde.RedirectionInterdite().redirect_request(None, None, 302, '', {}, 'https://autre.com'))
+        from urllib.request import Request
+        handler = sonde.RedirectionsStreamlit('https://exemple.streamlit.app')
+        req = Request('https://exemple.streamlit.app/_stcore/health')
+        for url in ('https://autre.com', 'http://exemple.streamlit.app', 'https://cle@exemple.streamlit.app',
+                    'https://streamlit.io.attaquant.com', 'https://exemple.streamlit.app:8443'):
+            self.assertIsNone(handler.redirect_request(req, None, 303, '', {}, url))
+        for url in ('https://exemple.streamlit.app/_stcore/health', 'https://share.streamlit.io/redirect'):
+            self.assertIsNotNone(handler.redirect_request(req, None, 303, '', {}, url))
+        self.assertEqual(handler.max_redirections, 5)
+
+    def test_page_auth_ok_ne_suffit_pas(self):
+        rep = Reponse()
+        rep.geturl = lambda: 'https://share.streamlit.io/login'
+        self.assertFalse(sonde.sonder('https://exemple.streamlit.app/_stcore/health', ouvrir=lambda *a, **k: rep)[0])
+
+    def test_ouvreur_et_cookies_partages(self):
+        from unittest.mock import patch
+        with patch.object(sonde, 'creer_ouvreur') as fabrique:
+            fabrique.return_value = lambda *a, **k: Reponse()
+            self.assertTrue(sonde.verifier('https://exemple.streamlit.app', journal=lambda _: None))
+            fabrique.assert_called_once_with('https://exemple.streamlit.app')
 
     def test_page_seule_ne_suffit_pas_et_reprise_bornee(self):
         appels, pauses = [], []
