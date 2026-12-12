@@ -49,3 +49,20 @@ python bot_telegram.py
 Un `Procfile` est fourni (`worker: python bot_telegram.py`). Si `PORT` (ou `WEBHOOK_PORT`) est défini, le service expose aussi `GET /health` et `POST /webhook/paiement` (sécurisé par `WEBHOOK_SECRET` en HMAC-SHA256).
 
 > **Les 3 règles d'or** : un spécialiste + tâches protégées par des guardrails · outils gratuits · **validation humaine** avant toute vente, encaissement ou publication (un audit IA ne remplace pas un avocat).
+
+## Boutique indépendante (prototype catalogue)
+
+Le dossier `boutique/` contient un catalogue public et une administration privée,
+reliés aux agents Marketeur et Vente par une API limitée aux brouillons.
+Démarrage : `python -m boutique.serveur` après configuration de deux clés serveur
+distinctes. Voir [le guide](docs/boutique_independante.md).
+
+**Paiements, commandes clients et livraison numérique non activés.** Le catalogue
+n'est pas une boutique de vente complète et ne remplace pas encore Chariow.
+
+### Papi Mobile Money sur place (sandbox)
+
+Formulaire local MVola/Airtel/Orange sans redirection, commandes SQLite et notifications
+signées, désactivé par défaut. Paiements réels et livraison non activés. Le mode test
+requiert impérativement une **clé d'application Papi sandbox**, pas une clé de production.
+Voir [configuration Papi et hébergement Python/Docker](docs/papi_hebergement.md).

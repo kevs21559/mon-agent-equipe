@@ -1,0 +1,2 @@
+# Dépendance de développement uniquement ; aucune clé Papi nécessaire.
+pytest>=8.3,<10
