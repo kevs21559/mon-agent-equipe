@@ -183,16 +183,15 @@ def test_signature_invalide_ne_modifie_pas_la_commande(contexte):
     assert papi.compter('GET') == 0
 
 
-@pytest.mark.xfail(strict=True, reason='Défaut connu : ancien PENDING signé rejeté au lieu d’être acquitté sans rétrogradation')
-def test_evenement_ancien_acquitte_apres_succes(contexte):
+@pytest.mark.parametrize('final', ['SUCCESS', 'FAILED'])
+def test_evenement_ancien_acquitte_apres_etat_final(contexte, final):
     _, _, service, j = contexte
     initier(contexte)
-    service.notification(*notification(contexte, 'SUCCESS'))
+    service.notification(*notification(contexte, final))
     assert service.notification(*notification(contexte, 'PENDING')) == {'ok': True}
-    assert service.lire(j['id'], j['jeton'])['statut'] == 'SUCCESS'
+    assert service.lire(j['id'], j['jeton'])['statut'] == final
 
 
-@pytest.mark.xfail(strict=True, reason='Défaut connu : absence de contrainte UNIQUE sur papi_reference non vide')
 def test_unicite_transaction_imposee_par_sqlite(contexte):
     cat, _, service, j = contexte
     initier(contexte)
@@ -258,3 +257,77 @@ def test_webhook_http_panne_puis_renvoi_reussi(contexte, http_local):
     assert http_local(*evenement)[0] == 200
     assert service.lire(j['id'], j['jeton'])['statut'] == 'SUCCESS'
     assert papi.compter('POST') == 1
+
+
+@pytest.mark.parametrize('champs', [dict(amount=1), dict(notificationToken='autre'),
+    dict(paymentReference='autre'), dict(currency='EUR'), dict(paymentMethod='ORANGE_MONEY')])
+def test_ancien_pending_incoherent_reste_refuse(contexte, champs):
+    _, _, service, j = contexte
+    initier(contexte)
+    service.notification(*notification(contexte))
+    with pytest.raises(Refus):
+        service.notification(*notification(contexte, 'PENDING', **champs))
+    assert service.lire(j['id'], j['jeton'])['statut'] == 'SUCCESS'
+
+
+@pytest.mark.parametrize('final,contradictoire', [('SUCCESS', 'FAILED'), ('FAILED', 'SUCCESS')])
+def test_etat_final_contradictoire_reste_refuse(contexte, final, contradictoire):
+    _, _, service, j = contexte
+    initier(contexte)
+    service.notification(*notification(contexte, final))
+    with pytest.raises(Refus):
+        service.notification(*notification(contexte, contradictoire))
+    assert service.lire(j['id'], j['jeton'])['statut'] == final
+
+
+def test_migration_base_existante_preserve_commandes_et_valeurs_vides(contexte):
+    cat, papi, service, j = contexte
+    initier(contexte)
+    for _ in range(2):
+        service.creer(service.lire(j['id'], j['jeton'])['produit'])
+    with cat.connexion() as c:
+        c.execute('DROP INDEX commandes_papi_reference_unique')
+        avant = [tuple(r) for r in c.execute('SELECT * FROM commandes ORDER BY id')]
+    Commandes(cat, papi)
+    Commandes(cat, papi)  # Migration rejouable.
+    with cat.connexion() as c:
+        assert [tuple(r) for r in c.execute('SELECT * FROM commandes ORDER BY id')] == avant
+        with pytest.raises(sqlite3.IntegrityError):
+            c.execute("UPDATE commandes SET papi_reference='transaction-simulee' WHERE papi_reference=''")
+
+
+def test_migration_bloquee_sur_doublons_sans_perte(contexte):
+    cat, papi, service, j = contexte
+    initier(contexte)
+    autre = service.creer(service.lire(j['id'], j['jeton'])['produit'])
+    with cat.connexion() as c:
+        c.execute('DROP INDEX commandes_papi_reference_unique')
+        c.execute('UPDATE commandes SET papi_reference=? WHERE id=?',
+                  ('transaction-simulee', autre['id']))
+        avant = [tuple(r) for r in c.execute('SELECT * FROM commandes ORDER BY id')]
+    with pytest.raises(ValueError, match='Migration interrompue'):
+        Commandes(cat, papi)
+    with cat.connexion() as c:
+        assert [tuple(r) for r in c.execute('SELECT * FROM commandes ORDER BY id')] == avant
+
+
+def test_conflit_transaction_http_non_acquitte_et_sans_ecriture_partielle(contexte, http_local):
+    cat, _, service, j = contexte
+    initier(contexte)
+    autre = service.creer(service.lire(j['id'], j['jeton'])['produit'])
+    # Le faux prestataire tente de réutiliser la référence d'une autre commande.
+    with pytest.raises(Refus):
+        service.payer(autre['id'], autre['jeton'], dict(DONNEES))
+    assert service.lire(autre['id'], autre['jeton'])['statut'] == 'A_VERIFIER'
+    evenement = notification(contexte, merchantPaymentReference=autre['id'])
+    assert http_local(*evenement)[0] == 403
+    assert service.lire(autre['id'], autre['jeton'])['papi_reference'] == ''
+    assert service.lire(j['id'], j['jeton'])['statut'] == 'PENDING'
+
+
+def test_ancien_pending_http_acquitte_sans_retrogradation(contexte, http_local):
+    _, _, service, j = contexte
+    initier(contexte)
+    assert http_local(*notification(contexte))[0] == 200
+    assert http_local(*notification(contexte, 'PENDING'))[0] == 200
+    assert service.lire(j['id'], j['jeton'])['statut'] == 'SUCCESS'

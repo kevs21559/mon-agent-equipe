@@ -2,24 +2,22 @@
 
 ## Périmètre et sécurité
 
-Boutique de produits numériques uniquement. Aucun code applicatif modifié pendant
-cette étape, aucun secret utilisé, aucun paiement réel ou appel au sandbox distant.
-La nouvelle suite bloque le véritable adaptateur Papi et les connexions socket hors
-127.0.0.1. Les requêtes HTTP de ces tests visent un serveur local temporaire et une
-base SQLite temporaire. Les valeurs de signature et de transaction sont fictives.
+Boutique de produits numériques uniquement. Aucun secret utilisé, aucun paiement réel
+ni appel au sandbox distant. Les tests bloquent le véritable adaptateur Papi et les
+connexions socket hors 127.0.0.1. Le serveur HTTP et les bases SQLite sont temporaires.
+Les valeurs de signature et de transaction sont fictives.
 
 Fichier : `tests/paiement/test_papi_scenarios.py`.
 
-## Résultats constatés
+## Résultats après les deux corrections autorisées
 
-- Nouvelle suite : **18 réussites, 2 défauts connus reproduits (xfail strict)**.
-- Ensemble des tests via pytest : **45 réussites, 1 ignoré, 2 xfail**.
-- Suite historique unittest, sans dépendre de pytest : **27 réussites, 1 ignoré**.
+- Scénarios pytest ajoutés pour le paiement : **32 réussites**, aucun xfail.
+- Ensemble des tests via pytest : **59 réussites, 1 ignoré**.
+- Suite historique unittest : **27 réussites, 1 ignoré**.
 - Le test ignoré concerne MoviePy, pas le paiement.
 
-Un xfail n'est pas une réussite fonctionnelle : il documente un comportement attendu
-qui échoue aujourd'hui. Le mode strict fera échouer la suite si la correction rend le
-test passant sans retrait de ce marquage. Les deux défauts n'ont pas été corrigés.
+Les deux défauts initialement reproduits avec xfail ont été corrigés et leurs marquages
+retirés. Des tests de non-régression supplémentaires couvrent la migration et les refus.
 
 | Scénario | Résultat |
 |---|---|
@@ -34,36 +32,40 @@ test passant sans retrait de ce marquage. Les deux défauts n'ont pas été corr
 | Signature invalide | Refus, état inchangé |
 | Notification HTTP correctement traitée | 200 après persistance visible dans SQLite |
 | Lecture Papi indisponible pendant le callback, puis renvoi | 503 puis 200 après rétablissement, pas de nouvelle initiation |
-| Ancien PENDING signé reçu après SUCCESS | Défaut reproduit : Refus au lieu d'acquittement sans effet |
-| Unicité SQL de la référence de transaction | Défaut reproduit : duplication non empêchée par SQLite |
+| Ancien PENDING signé après SUCCESS ou FAILED | Acquitté sans modifier l'état final |
+| Ancien PENDING avec montant, méthode, devise, jeton ou référence incompatibles | Toujours refusé |
+| État final contradictoire | Toujours refusé, état préservé |
+| Référence de transaction répétée | Refus par SQLite et par l'application, callback non acquitté |
+| Migration d'une base existante sans doublons | Commandes préservées, plusieurs références vides permises, migration rejouable |
+| Migration d'une base contenant des doublons | Démarrage bloqué avec diagnostic, aucune commande supprimée ou modifiée |
 | CANCELLED, EXPIRED, REFUNDED | Non implémentés : rejetés sans faux succès, pas des parcours validés |
 
-## Corrections proposées, non appliquées
+## Corrections appliquées dans boutique/papi.py
 
-### 1. Notification ancienne après état final
+### 1. Événements anciens
 
-Aujourd'hui `Commandes.appliquer` refuse toute différence avec un état final et le
-serveur renvoie 403. L'état SUCCESS reste protégé, mais le prestataire peut renvoyer
-inutilement un ancien événement légitime.
+Après validation des références, méthode, montant, devise et jeton, `appliquer` ignore
+un PENDING reçu sur un état final SUCCESS ou FAILED. Le callback valide est alors
+acquitté. La signature reste obligatoirement vérifiée par le gestionnaire de notification.
+Un doublon de l'état final est également sans effet. Un état final contradictoire ou des
+données incohérentes restent refusés. Aucun statut final n'est rétrogradé.
 
-Proposition : après toutes les validations d'identité, montant, méthode, signature et
-jeton, acquitter un ancien PENDING connu sans modifier SUCCESS ou FAILED. Continuer à
-refuser un événement portant une autre identité ou un état final contradictoire ;
-prévoir alors une vérification serveur et une trace d'anomalie. Adapter le test et
-retirer son xfail après validation de la correction.
+### 2. Unicité des transactions
 
-### 2. Référence de transaction non unique en base
+Au démarrage, une transaction SQLite BEGIN IMMEDIATE recherche des références non
+vides dupliquées puis crée l'index unique partiel `commandes_papi_reference_unique`
+sur `papi_reference WHERE papi_reference <> ''`.
 
-La référence de commande est unique et les contrôles applicatifs comparent la référence
-Papi aux événements, mais `papi_reference` n'a pas de contrainte UNIQUE.
+Si des doublons préexistent, le démarrage échoue avec un diagnostic sans exposer les
+références et sans supprimer de données. Il faut réconcilier manuellement ces anomalies,
+pas effacer des commandes pour contourner le contrôle. Plusieurs références vides restent
+permises avant initiation. Sauvegarder la base avant toute mise à jour du service.
 
-Proposition : migration avec détection préalable des doublons non vides, puis index
-unique partiel sur `papi_reference WHERE papi_reference <> ''`. Conserver plusieurs
-valeurs vides pour les commandes pas encore initiées. Une anomalie existante doit
-bloquer la migration avec diagnostic, jamais entraîner une suppression de commandes.
-Gérer proprement une violation d'unicité sans acquittement 2xx du traitement échoué.
+Une violation d'intégrité pendant l'application d'un paiement est convertie en refus
+contrôlé. La transaction est annulée, le callback ne répond pas 2xx et aucune écriture
+partielle du paiement n'est conservée. Une initiation incertaine reste A_VERIFIER.
 
-## Limites de cette étape
+## Limites
 
 - Les mocks valident le comportement local, pas le contrat effectif avec Papi.
 - L'annulation opérateur, l'expiration et le remboursement restent à définir selon les
@@ -73,18 +75,18 @@ Gérer proprement une violation d'unicité sans acquittement 2xx du traitement �
   l'idempotence testée porte sur le paiement d'une même commande uniquement.
 - Aucun test de charge, aucune mesure du nombre d'utilisateurs supportés.
 - Pas de test de navigateur, de livraison de fichier, de SMS ou de WhatsApp.
-- Pas de livraison physique ni de gestion de dernier article pour un fichier illimité.
-- Aucun changement du serveur, du schéma SQL, du design ou du déploiement.
+- Pas de livraison physique ni de stock de dernier article pour un fichier illimité.
+- Aucun changement du design ou du déploiement. Les paiements réels restent désactivés.
 
 ## Exécuter sous Windows depuis la racine du dépôt
 
-Installer les dépendances de test (sans modifier les dépendances de production) :
+Installer les dépendances de test, distinctes des dépendances de production :
 
 ```powershell
 python -m pip install -r requirements-test-boutique.txt
 ```
 
-Lancer uniquement les nouveaux scénarios :
+Lancer uniquement les scénarios :
 
 ```powershell
 python -m pytest tests/paiement/test_papi_scenarios.py -v -rx

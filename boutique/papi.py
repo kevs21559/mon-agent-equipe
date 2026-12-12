@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import time
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -79,6 +80,15 @@ class Commandes:
                 empreinte TEXT NOT NULL DEFAULT '', notification_token TEXT NOT NULL DEFAULT '',
                 papi_reference TEXT NOT NULL DEFAULT '', derniere_sonde REAL NOT NULL DEFAULT 0,
                 cree REAL NOT NULL)''')
+            # Migration atomique : aucune réparation destructive de données existantes.
+            c.execute('BEGIN IMMEDIATE')
+            doublon = c.execute("SELECT 1 FROM commandes WHERE papi_reference <> '' "
+                                "GROUP BY papi_reference HAVING COUNT(*) > 1 LIMIT 1").fetchone()
+            if doublon:
+                raise ValueError('Migration interrompue : références Papi dupliquées ; '
+                                 'réconciliation manuelle requise, aucune commande supprimée')
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS commandes_papi_reference_unique "
+                      "ON commandes(papi_reference) WHERE papi_reference <> ''")
 
     def creer(self, produit):
         if not self.papi.actif: raise Indisponible('Paiements test désactivés')
@@ -122,10 +132,16 @@ class Commandes:
                 raise Refus('Tentative de paiement différente')
             if row['notification_token'] and not hmac.compare_digest(row['notification_token'], paiement['notificationToken']):
                 raise Refus('Jeton paiement incompatible')
-            if row['statut'] in ('SUCCESS', 'FAILED') and row['statut'] != statut:
+            if row['statut'] in ('SUCCESS', 'FAILED'):
+                # Toutes les validations ont eu lieu avant cet acquittement sans effet.
+                if statut in ('PENDING', row['statut']):
+                    return
                 raise Refus('Statut final immuable')
-            c.execute('UPDATE commandes SET statut=?, notification_token=?, papi_reference=? WHERE id=?',
-                      (statut, paiement['notificationToken'], paiement['papiPaymentReference'], ident))
+            try:
+                c.execute('UPDATE commandes SET statut=?, notification_token=?, papi_reference=? WHERE id=?',
+                          (statut, paiement['notificationToken'], paiement['papiPaymentReference'], ident))
+            except sqlite3.IntegrityError:
+                raise Refus('Référence de transaction déjà associée ou données incompatibles') from None
 
     def payer(self, ident, jeton, data):
         if not self.papi.actif: raise Indisponible('Paiements test désactivés')
