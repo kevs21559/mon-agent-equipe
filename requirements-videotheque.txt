@@ -1,0 +1,2 @@
+# PC seulement. Modèle local à préparer séparément ; aucun téléchargement automatique.
+faster-whisper>=1.1,<2

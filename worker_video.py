@@ -45,7 +45,13 @@ def main():
         prise = dossier / (ident + '.en_cours')
         prise.write_text(json.dumps(job), encoding='utf-8')
         try:
-            resultat = str(app.lancer_montage_video(job['demande']))
+            from videotheque import PREFIXE, traiter_distant
+            if job['demande'].startswith(PREFIXE):
+                rapport = traiter_distant(job['demande'], app.TELEGRAM_TOKEN)
+                # Résumé seulement dans D1 : aucun texte OCR/transcrit ni média.
+                resultat = json.dumps({k: rapport[k] for k in ('id', 'statut', 'etapes') if k in rapport}, ensure_ascii=False)
+            else:
+                resultat = str(app.lancer_montage_video(job['demande']))
             echec = False
         except Exception as erreur:
             # Diagnostic local uniquement, masqué par le même filtre que l'application.
@@ -55,7 +61,7 @@ def main():
             except Exception:
                 detail = "Détail indisponible ; vérifier la configuration de l'application."
             print(f"Échec montage {ident} ({type(erreur).__name__}) : {detail}", flush=True)
-            resultat = 'Échec du montage sur le PC ; consulter le journal local demarrage.log pour le diagnostic.'
+            resultat = 'Échec du traitement sur le PC ; consulter le journal local demarrage.log pour le diagnostic.'
             echec = True
         data = dict(id=ident, bail=job['bail'], resultat=resultat[:100000], echec=echec)
         cible = dossier / (ident + '.json')

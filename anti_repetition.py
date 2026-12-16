@@ -37,3 +37,5 @@ class AntiRepetition:
 
 
 MONTAGES_TELEGRAM = AntiRepetition()
+
+VIDEOS_TELEGRAM = AntiRepetition(delai=86400)
