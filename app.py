@@ -7248,11 +7248,21 @@ async def monteur_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Les rendus accessibles sont envoyés dans Telegram, sans publication. /travaux pour les retrouver."
         )
         return
-    await update.effective_message.reply_text("🎬 Demande transmise au Monteur. Je n'annoncerai pas un rendu avant sa création.")
+    from anti_repetition import MONTAGES_TELEGRAM
+    chat = update.effective_chat.id
+    try:
+        if not MONTAGES_TELEGRAM.reserver(chat, "monteur", demande):
+            return  # Ni second montage ni nouvelle réponse pour un doublon récent.
+    except RuntimeError as e:
+        await update.effective_message.reply_text(str(e))
+        return
     try:
         resultat = await asyncio.to_thread(lancer_montage_video, demande)
     except Exception as e:
         resultat = "Montage impossible : " + expliquer_erreur(e)
+    finally:
+        # Conserver la protection même après un échec : pas de relance implicite.
+        MONTAGES_TELEGRAM.terminer(chat, "monteur", demande)
     await _envoyer_long_telegram(update.effective_message, str(resultat))
 
 
