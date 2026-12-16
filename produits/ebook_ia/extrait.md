@@ -1,6 +1,6 @@
 # Préparer tes contenus sans repartir de zéro
 
-**Razafy bt · Extrait de travail, version 0.2**
+**Razafy bt · Extrait de travail, version 0.3**
 
 Tu travailles à ton compte, tu gères les publications d’un client ou tu vends tes propres produits ? Pour cet exercice, choisis une seule offre. On va préparer sa présentation, puis trois publications à partir des mêmes informations. Pas besoin de connaître le code ni de connecter ta boutique.
 
@@ -39,11 +39,11 @@ Recopie cette fiche dans tes notes. Écris « À COMPLÉTER » quand une répons
 
 ## Si ton offre n’est pas encore prête
 
-Tu peux t’entraîner avec le cas ci-dessous. **Tout est fictif, y compris le prix. Ce produit n’est pas en vente chez Razafy bt.**
+Pour suivre les étapes, nous utiliserons le même cas pratique tout au long du guide. Le produit et son prix servent uniquement d’exemple ; ils ne constituent pas une offre de Razafy bt.
 
 Tu prépares un PDF intitulé « Mon planning de contenus sur 7 jours ». Il s’adresse aux indépendants débutants qui rédigent eux-mêmes leurs publications. Le document contient deux pages : sept cases de planification et une checklist de relecture. Il s’ouvre avec un lecteur PDF compatible, mais il n’inclut pas de fichier modifiable.
 
-Pour l’exercice, le prix est de **12 000 Ar**. Il n’y a ni accompagnement individuel ni publication automatique. Les modalités d’accès, le contact, les conditions de remboursement et le lien restent à compléter. Tant que ces points manquent, on prépare un brouillon, pas une annonce à publier.
+Le prix retenu est de **12 000 Ar**. Les modalités d’accès, le contact, les conditions de remboursement et le lien seront renseignés dans la fiche de départ.
 
 ---
 
@@ -67,15 +67,15 @@ Pour l’exercice, le prix est de **12 000 Ar**. Il n’y a ni accompagnement in
 
 ## Le genre de texte qu’on cherche
 
-Voici un exemple rédigé pour ce guide à partir du cas fictif, pas un résultat testé auprès d’acheteurs :
+Avec cette fiche de départ, voici une présentation possible :
 
 **Mon planning de contenus sur 7 jours**
 
 Tu prépares les publications de ton activité, mais tes idées restent dispersées dans tes notes ? Ce planning PDF te propose sept cases pour les répartir sur une semaine. Une checklist sur la seconde page te permet de relire tes contenus avant de les publier. Le document s’adresse aux indépendants débutants qui veulent poser leur planning par écrit. Tu choisis les sujets, tu rédiges les textes et tu publies toi-même. Le fichier contient deux pages à consulter avec un lecteur PDF compatible. Il n’inclut pas de version modifiable, d’accompagnement individuel ni de publication automatique.
 
-**Prix d’exercice : 12 000 Ar.** Accès, contact, remboursement et lien : À COMPLÉTER. Aucun résultat commercial garanti.
+**Prix : 12 000 Ar.** Accès, contact, remboursement et lien : À COMPLÉTER.
 
-Remarque ce que ce texte fait : il nomme une situation, décrit le document et explique ses limites. Il ne prétend pas que deux pages de planning vont transformer ton activité.
+Le texte répond aux premières questions du lecteur : à qui s’adresse le document, que contient-il et comment s’utilise-t-il ?
 
 ---
 
@@ -93,7 +93,7 @@ Compare le brouillon à ta fiche de départ. Pour notre exemple :
 | « Tu reçois le fichier instantanément » | Tu retires : le délai n’est pas renseigné |
 | « Un tableau Excel est inclus » | Tu retires : seul un PDF est prévu |
 | « Double tes ventes en une semaine » | Tu retires : rien ne le démontre |
-| « Prix : 12 000 Ar » | Tu gardes pour l’exercice uniquement |
+| « Prix : 12 000 Ar » | Tu gardes : le prix correspond à la fiche |
 
 Si tu travailles pour un client, fais-lui valider les engagements commerciaux. Un texte agréable à lire ne vaut pas son accord.
 
@@ -111,7 +111,7 @@ Relis quand même la modification, puis enregistre la version retenue. Garde une
 
 ## 5. Pars de ta fiche validée
 
-Inutile de répéter la même annonce mot pour mot. Tu peux aborder un conseil, montrer le produit, puis présenter l’offre. Ce petit calendrier est un point de départ à adapter à tes lecteurs, pas une fréquence de publication garantie efficace.
+Inutile de répéter la même annonce mot pour mot. Tu peux aborder un conseil, montrer le produit, puis présenter l’offre. Adapte ce petit calendrier aux questions que tes lecteurs te posent déjà.
 
 | Publication | Ce que ton lecteur doit comprendre |
 | --- | --- |
@@ -133,11 +133,11 @@ Tu prépares les publications de ton activité ? Avant de chercher une phrase d�
 
 Dans cet exemple de planning PDF, les sept cases servent à répartir tes sujets sur une semaine. La checklist de la seconde page accompagne ta relecture. Le document ne rédige pas et ne publie pas à ta place. Pour le montrer, prépare une capture lisible d’une vraie page du fichier final, sans informations privées.
 
-**Publication 3 : présenter l’offre, brouillon non publiable**
+**Publication 3 : présenter l’offre**
 
-Tu cherches un support pour noter tes prochains sujets de publication ? « Mon planning de contenus sur 7 jours » est un exemple de PDF de deux pages, avec sept cases et une checklist. Prix fictif : 12 000 Ar. Pas de version modifiable ni d’accompagnement individuel. Accès, contact et remboursement : À COMPLÉTER. Fiche : [LIEN PRODUIT VALIDÉ].
+Tu cherches un support pour noter tes prochains sujets de publication ? « Mon planning de contenus sur 7 jours » est un PDF de deux pages, avec sept cases et une checklist. Prix : 12 000 Ar. Pas de version modifiable ni d’accompagnement individuel. Accès, contact et remboursement : À COMPLÉTER. Fiche : [LIEN PRODUIT VALIDÉ].
 
-Avant toute utilisation commerciale, remplace ce cas fictif par ton offre réelle et complète les informations manquantes.
+Pour tes propres publications, reprends les informations de ton offre et complète les champs avant de publier.
 
 ## Mets le bon lien au bon endroit
 
@@ -153,17 +153,17 @@ Quand ta vraie fiche sera publiée sur Chariow, copie son lien public et vérifi
 - Tout ce que tu annonces existe dans le produit ou la prestation.
 - Le prix, la devise et le lien correspondent à la fiche de vente.
 - Les modalités d’accès, le contact et les conditions applicables sont confirmés.
-- Tu n’as laissé aucun « À COMPLÉTER » ni prix d’exercice dans une annonce finale.
+- Tous les champs sont remplis et le prix a été confirmé avant la publication.
 - Tu n’as ajouté ni faux témoignage, ni résultat garanti, ni fausse urgence.
 - Ton visuel montre le vrai produit sans exposer de données personnelles.
 - Tu as relu et validé le texte avant sa publication manuelle.
 
 Enregistre ta fiche de départ, la présentation validée et les trois publications dans des documents séparés. Tu pourras les reprendre sans refaire la même demande à l’IA. Quand une information change, corrige aussi les textes encore programmés ou non publiés.
 
-**Tu as terminé l’exercice si tu peux justifier chaque affirmation de ta fiche et refaire la méthode pour une autre offre.** Ce travail ne garantit pas des ventes ; il t’aide à présenter honnêtement ce que tu proposes.
+**Ton premier contenu est prêt quand tu peux expliquer chaque affirmation de ta fiche et reprendre la même méthode pour une autre offre.**
 
 ## Dis-nous ce qui t’a manqué
 
 Quelle partie as-tu pu réaliser pour ton activité ? À quel moment as-tu bloqué ? Un exemple de prestation freelance t’aurait-il été plus utile qu’un produit PDF ? Tes réponses nous aideront à améliorer le guide. Aucun retour ne sera publié comme témoignage sans ton autorisation.
 
-Cet extrait s’arrête ici. Le suivi des prospects et l’automatisation formulaire → tableau → notification ne sont pas inclus dans cette version. Les procédures, les limites et les coûts devront être vérifiés avant la rédaction de ces projets.
+La suite du guide sera consacrée au suivi des prospects, puis à une première automatisation : formulaire → tableau → notification. Cet extrait se termine avec la préparation de tes contenus.
