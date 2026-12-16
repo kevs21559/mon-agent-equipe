@@ -8465,6 +8465,25 @@ with t_conn:
     if st.session_state.get("diag_pool_api"):
         st.text(st.session_state["diag_pool_api"])
 
+    st.subheader("Diagnostic IA — 0 token")
+    st.caption(
+        "Teste CrewAI et LiteLLM dans cet environnement, avec une clé factice et le réseau bloqué. "
+        "Ne vérifie ni les quotas ni la disponibilité des API. Aucun montage n'est lancé."
+    )
+    if st.button("Diagnostic IA — 0 token", key="btn_diagnostic_initialisation_ia"):
+        from diagnostic_ia import diagnostic_initialisation_ia
+        with st.spinner("Vérification locale des imports (60 secondes maximum pour les deux tests)..."):
+            st.session_state["diagnostic_initialisation_ia"] = diagnostic_initialisation_ia(
+                MODELES.get("groq", "groq/openai/gpt-oss-120b")
+            )
+    if st.session_state.get("diagnostic_initialisation_ia"):
+        st.code(_masquer(json.dumps(st.session_state["diagnostic_initialisation_ia"],
+                                   ensure_ascii=False, indent=2)), language="json")
+        st.caption(
+            "Un succès valide seulement l'initialisation dans un processus neuf. "
+            "Le bot déjà démarré peut avoir un état différent."
+        )
+
     st.subheader("🖥️ Moteur vidéo & matériel (CPU / RAM / QuickSync)")
     st.text(ma.diagnostic_materiel_video(rapide=est_mode_rapide()))
     if st.button("🔄 Re-détecter l'encodeur vidéo FFmpeg", key="btn_redetect_ffmpeg"):
