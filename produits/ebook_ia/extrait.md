@@ -1,6 +1,6 @@
 # Préparer tes contenus sans repartir de zéro
 
-**Razafy bt · Extrait de travail · Version 0.4**
+**Extrait de travail · Version 0.5**
 
 Tu travailles à ton compte, tu prépares les publications d’un client ou tu vends tes produits ? Choisis une seule offre. On va en tirer une présentation claire et trois publications, sans repartir de zéro à chaque fois.
 
@@ -47,7 +47,7 @@ Si tu travailles pour un client, fais-lui confirmer les informations. Si c’est
 | Ce qui n’est pas compris | À COMPLÉTER |
 | Contact, conditions applicables et lien de vente | À COMPLÉTER |
 
-**Cas pratique :** le produit et le prix ci-dessous servent d’exemple pédagogique, pas d’offre de Razafy bt.
+**Cas pratique :** le produit et le prix ci-dessous servent uniquement d’exemple pédagogique.
 
 Notre fiche décrit « Mon planning de contenus sur 7 jours », un PDF de deux pages destiné aux indépendants débutants. Il contient sept cases de planification et une checklist de relecture. Prix : **12 000 Ar**. Aucun fichier modifiable, accompagnement individuel ou système de publication n’est fourni. L’accès, le contact, les conditions de remboursement et le lien restent à compléter.
 
