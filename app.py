@@ -7434,6 +7434,8 @@ async def _soumettre_action_video(update, demande):
     for nom in ("VIDEO_QUEUE_URL", "VIDEO_QUEUE_TOKEN"):
         os.environ[nom] = secret(nom, "").strip()
     try:
+        from actions_videotheque import lier_destinataire
+        demande = lier_destinataire(demande, update.effective_chat.id)
         job = await asyncio.to_thread(liaison_video.soumettre, demande)
         await update.effective_message.reply_text("Demande en attente sur le PC, pas encore exécutée. Résultat : /videotheque " + job["id"])
     except Exception:
@@ -7521,6 +7523,8 @@ async def handle_video_bibliotheque(update: Update, context: ContextTypes.DEFAUL
     from anti_repetition import VIDEOS_TELEGRAM
     try:
         demande = encoder(media.file_id, media.file_unique_id, getattr(source, "caption", "") or "")
+        from actions_videotheque import lier_destinataire
+        demande = lier_destinataire(demande, update.effective_chat.id)
         cle = media.file_unique_id
         if not VIDEOS_TELEGRAM.reserver(update.effective_chat.id, "bibliotheque", cle):
             return  # Pas de seconde tâche ni seconde réponse pour un doublon récent.
