@@ -77,7 +77,12 @@ def main():
         if job['demande'].startswith((PREFIXE, ACTION_PREFIXE)):
             # Une seule tentative de notification. Le résultat durable reste consultable dans la file.
             try:
-                app.send_telegram("Résultat PC " + ident + " :\n" + resultat[:3500])
+                from actions_videotheque import destinataire
+                chat = destinataire(job['demande'])
+                if chat is not None:
+                    app.send_telegram("Résultat PC " + ident + " :\n" + resultat[:3500], chat_id=chat)
+                else:
+                    print('Ancienne demande sans destinataire ; résultat consultable dans la file.', flush=True)
             except Exception:
                 print('Notification Telegram non confirmée ; résultat conservé dans la file.', flush=True)
 

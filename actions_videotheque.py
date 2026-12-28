@@ -16,6 +16,34 @@ def encoder(action, **data):
     return PREFIXE + json.dumps(dict(data, action=action), ensure_ascii=True)
 
 
+def _chat(valeur):
+    texte = str(valeur)
+    if not re.fullmatch(r"-?[1-9][0-9]{0,18}", texte) or not -(2**63) < int(texte) < 2**63:
+        raise ValueError('Destinataire Telegram invalide')
+    return texte
+
+
+def lier_destinataire(demande, chat):
+    """Appelé uniquement après autorisation du propriétaire côté bot, jamais depuis les args utilisateur."""
+    from videotheque import PREFIXE as IMPORT_PREFIXE
+    prefixe = next((p for p in (PREFIXE, IMPORT_PREFIXE) if demande.startswith(p)), None)
+    if prefixe is None:
+        raise ValueError('Type de demande inconnu')
+    data = json.loads(demande[len(prefixe):])
+    data['chat_retour'] = _chat(chat)
+    return prefixe + json.dumps(data, ensure_ascii=True)
+
+
+def destinataire(demande):
+    from videotheque import PREFIXE as IMPORT_PREFIXE
+    prefixe = next((p for p in (PREFIXE, IMPORT_PREFIXE) if demande.startswith(p)), None)
+    if prefixe is None:
+        return None
+    data = json.loads(demande[len(prefixe):])
+    valeur = data.get('chat_retour')
+    return _chat(valeur) if valeur is not None else None
+
+
 def original(ident):
     from videotheque import racine
     if not re.fullmatch('[0-9a-f]{64}', ident):
@@ -83,8 +111,10 @@ def executer(demande, app):
                             'extrait_non_fiable': t['extrait_non_fiable'][:500]} for t in trouves], ensure_ascii=False)
     if action == 'reprendre':
         chemin = original(data['id'])
-        # Sauvegarde média uniquement ; le destinataire vient de la configuration propriétaire du PC.
-        ok, _ = app.send_telegram_document(str(chemin), legende='Original conservé dans la vidéothèque')
+        chat = destinataire(demande)
+        if chat is None:
+            return 'Ancienne demande sans destinataire : aucun fichier envoyé. Faire une nouvelle demande /reprendre depuis le bot mis à jour.'
+        ok, _ = app.send_telegram_document(str(chemin), legende='Original conservé dans la vidéothèque', chat_id=chat)
         return 'Original envoyé dans Telegram.' if ok else 'Envoi du fichier non confirmé ; original conservé, aucune nouvelle analyse.'
     if action == 'youtube':
         return publier(data['id'], data['titre'], data.get('description', ''), data['visibilite'],

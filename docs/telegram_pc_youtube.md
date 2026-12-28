@@ -12,7 +12,7 @@
 
 Mettre d'abord à jour le PC (worker arrêté, fichiers sauvegardés), notamment `app.py`, `worker_video.py`, `actions_videotheque.py` et les dépendances Python déjà présentes dans le dépôt. Le nouveau module utilise seulement la bibliothèque standard en dehors des bibliothèques Google déjà déclarées dans requirements.txt. Ne pas écraser les secrets, configurations de file, modèles ou médias. Puis déployer le même code sur Streamlit et ne lancer qu'un superviseur PC.
 
-Secrets cloud : VIDEO_QUEUE_URL, VIDEO_QUEUE_TOKEN au niveau racine. Même file sur le PC. Le PC doit disposer de TELEGRAM_BOT_TOKEN et du chat propriétaire configuré/associé pour les notifications et restitutions. Les paramètres d'environnement du PC (PATH, modèle Whisper) doivent être visibles par le superviseur ; vérifier le démarrage automatique après reconnexion Windows.
+Secrets cloud : VIDEO_QUEUE_URL, VIDEO_QUEUE_TOKEN au niveau racine. Même file sur le PC. Le PC doit disposer du même TELEGRAM_BOT_TOKEN valide que le bot cloud. Pour les nouvelles demandes, le chat de retour est pris automatiquement dans le message autorisé côté bot puis transmis par la file privée ; TELEGRAM_CHAT_ID n'est pas nécessaire sur le PC pour ces restitutions et notifications. Les paramètres d'environnement du PC (PATH, modèle Whisper) doivent être visibles par le superviseur ; vérifier le démarrage automatique après reconnexion Windows.
 
 ## Sauvegarde et recherche
 
@@ -58,3 +58,11 @@ Les envois `/reprendre` et notifications ne sont pas garantis exactement une foi
 Tests unitaires avec appels Google/Telegram simulés : confirmation chat/expiration/usage unique, confinement des chemins, absence de repli cloud, animation en réponse, recherche distante, restitution, clés manquantes, réservation après issue incertaine, upload simulé et visibilité retournée.
 
 Aucun upload YouTube réel, aucun OAuth utilisateur ni transfert réel depuis le PC de l'utilisateur ne sont réalisés dans le sandbox. Il faut mettre à jour les deux côtés puis effectuer un seul test de transfert. Tester ensuite une publication privée explicitement confirmée, avant d'utiliser le public.
+
+## Correction du destinataire de retour
+
+Les nouvelles soumissions portent `chat_retour`, dérivé de `update.effective_chat.id` après contrôle du propriétaire ; il n'est pas lu dans les arguments de commande ou la légende. La valeur est validée avant utilisation et transite seulement dans la file privée authentifiée. Ne pas partager le token de cette file : les workers font confiance à ses demandes.
+
+`/reprendre` envoie explicitement le document à ce chat, sans dépendre d'une association locale au PC. Les notifications utilisent le même destinataire. Les anciennes tâches sans destinataire ne sont pas redirigées vers un chat par défaut : le résultat reste consultable ; pour récupérer le média, effectuer une nouvelle demande `/reprendre` après mise à jour des deux côtés. Ne pas réimporter ni réanalyser l'original déjà conservé.
+
+Déploiement coordonné : mettre à jour `app.py`, `actions_videotheque.py` et `worker_video.py` sur le PC avant de déployer le cloud. Le bot doit déjà avoir été ouvert par le destinataire et ne pas être bloqué. Un échec réseau, de permissions ou de taille peut encore empêcher l'envoi ; le routage corrigé n'est pas une garantie de livraison.

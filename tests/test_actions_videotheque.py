@@ -25,6 +25,24 @@ class TestActions(unittest.TestCase):
         with self.assertRaises(ValueError):
             a.confirmer(ctx, 1, code)
 
+    def test_destinataire_valide_et_impose_par_bot(self):
+        from videotheque import encoder as importer
+        for demande in (a.encoder('rechercher'), importer('fichier', 'unique')):
+            self.assertIsNone(a.destinataire(demande))
+            lie = a.lier_destinataire(demande, -12345)
+            self.assertEqual(a.destinataire(lie), '-12345')
+            self.assertEqual(a.destinataire(a.lier_destinataire(lie, 98765)), '98765')
+            for invalide in ('@pseudo', '', 0, True, '12.3', '1' * 30, '123\n'):
+                with self.assertRaises(ValueError):
+                    a.lier_destinataire(demande, invalide)
+
+    def test_ancien_retour_sans_destinataire_aucun_envoi(self):
+        app = types.SimpleNamespace(send_telegram_document=Mock())
+        with patch.object(a, 'original', return_value=Path('/test/video')):
+            resultat = a.executer(a.encoder('reprendre', id='a'*64), app)
+        self.assertIn('sans destinataire', resultat)
+        app.send_telegram_document.assert_not_called()
+
     def test_chemin_confine(self):
         with tempfile.TemporaryDirectory() as temp, patch('videotheque.racine', return_value=Path(temp)):
             with self.assertRaises(ValueError):
@@ -96,8 +114,8 @@ class TestActions(unittest.TestCase):
     def test_restitution_pas_reanalyse(self):
         app = types.SimpleNamespace(send_telegram_document=Mock(return_value=(True, 'OK')))
         with patch.object(a, 'original', return_value=Path('/test/video')):
-            self.assertIn('envoyé', a.executer(a.encoder('reprendre', id='a'*64), app))
-        app.send_telegram_document.assert_called_once()
+            self.assertIn('envoyé', a.executer(a.lier_destinataire(a.encoder('reprendre', id='a'*64), 12345), app))
+        app.send_telegram_document.assert_called_once_with('/test/video', legende='Original conservé dans la vidéothèque', chat_id='12345')
 
 
 class TestTelegram(unittest.IsolatedAsyncioTestCase):
@@ -120,8 +138,19 @@ class TestTelegram(unittest.IsolatedAsyncioTestCase):
         with patch('liaison_video.soumettre', return_value={'id':'a'*32}) as submit, patch('anti_repetition.VIDEOS_TELEGRAM', AntiRepetition()):
             await fn(update, None)
         submit.assert_called_once()
+        self.assertEqual(a.destinataire(submit.call_args.args[0]), '1')
         self.assertIn('mise en attente', msg.reply_text.call_args.args[0])
         self.assertNotIn('Vidéothèque locale', msg.reply_text.call_args.args[0])
+
+    async def test_soumission_lie_au_chat_reel(self):
+        import os
+        msg = types.SimpleNamespace(reply_text=AsyncMock())
+        update = types.SimpleNamespace(effective_chat=types.SimpleNamespace(id=456), effective_message=msg)
+        fn = self.charger('_soumettre_action_video', secret=lambda *args: 'configuration', os=os, asyncio=asyncio)
+        demande = a.lier_destinataire(a.encoder('reprendre', id='a'*64), 999)
+        with patch('liaison_video.soumettre', return_value={'id':'b'*32}) as submit:
+            await fn(update, demande)
+        self.assertEqual(a.destinataire(submit.call_args.args[0]), '456')
 
     async def test_pas_de_file_pas_de_repli_local(self):
         msg = types.SimpleNamespace(video=types.SimpleNamespace(file_size=20), reply_text=AsyncMock())
