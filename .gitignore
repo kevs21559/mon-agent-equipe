@@ -33,3 +33,6 @@ resultats_worker/
 
 # Environnement de vérification vidéo local
 .venv-test-video/
+
+# Médias et textes privés de la vidéothèque
+videotheque_locale/
