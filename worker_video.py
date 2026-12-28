@@ -46,10 +46,15 @@ def main():
         prise.write_text(json.dumps(job), encoding='utf-8')
         try:
             from videotheque import PREFIXE, traiter_distant
-            if job['demande'].startswith(PREFIXE):
+            from actions_videotheque import PREFIXE as ACTION_PREFIXE, executer
+            if job['demande'].startswith(ACTION_PREFIXE):
+                resultat = executer(job['demande'], app)
+            elif job['demande'].startswith(PREFIXE):
                 rapport = traiter_distant(job['demande'], app.TELEGRAM_TOKEN)
                 # Résumé seulement dans D1 : aucun texte OCR/transcrit ni média.
-                resultat = json.dumps({k: rapport[k] for k in ('id', 'statut', 'etapes') if k in rapport}, ensure_ascii=False)
+                resume = {k: rapport[k] for k in ('id', 'statut', 'etapes') if k in rapport}
+                resume['original_sauvegarde_sur_pc'] = bool(rapport.get('original') and Path(rapport['original']).is_file())
+                resultat = json.dumps(resume, ensure_ascii=False)
             else:
                 resultat = str(app.lancer_montage_video(job['demande']))
             echec = False
@@ -69,6 +74,12 @@ def main():
         temporaire.write_text(json.dumps(data), encoding='utf-8')
         temporaire.replace(cible)
         prise.unlink()
+        if job['demande'].startswith((PREFIXE, ACTION_PREFIXE)):
+            # Une seule tentative de notification. Le résultat durable reste consultable dans la file.
+            try:
+                app.send_telegram("Résultat PC " + ident + " :\n" + resultat[:3500])
+            except Exception:
+                print('Notification Telegram non confirmée ; résultat conservé dans la file.', flush=True)
 
 
 if __name__ == '__main__':

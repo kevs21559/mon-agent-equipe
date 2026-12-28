@@ -7232,6 +7232,9 @@ async def handle_video_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
     vnote = getattr(msg, "video_note", None)
     if vnote is None:
         return
+    if est_chat_proprietaire(update.effective_chat.id):
+        await handle_video_bibliotheque(update, context)
+        return
     try:
         fichier = await vnote.get_file()
         octets = bytes(await fichier.download_as_bytearray())
@@ -7422,6 +7425,68 @@ _EXT_DOC_TEXTE = {
 }
 
 
+async def _soumettre_action_video(update, demande):
+    """Soumet une action explicite sans appeler de modèle et sans affirmer son succès."""
+    if not secret("VIDEO_QUEUE_URL", "").strip() or not secret("VIDEO_QUEUE_TOKEN", "").strip():
+        await update.effective_message.reply_text("File PC non configurée ; aucune action lancée.")
+        return
+    import liaison_video
+    for nom in ("VIDEO_QUEUE_URL", "VIDEO_QUEUE_TOKEN"):
+        os.environ[nom] = secret(nom, "").strip()
+    try:
+        job = await asyncio.to_thread(liaison_video.soumettre, demande)
+        await update.effective_message.reply_text("Demande en attente sur le PC, pas encore exécutée. Résultat : /videotheque " + job["id"])
+    except Exception:
+        await update.effective_message.reply_text("Soumission non confirmée ; ne pas répéter en boucle. Vérifier la file avant une nouvelle tentative.")
+
+
+async def reprendre_video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await verifier(update) or not est_chat_proprietaire(update.effective_chat.id):
+        return
+    ident = " ".join(getattr(context, "args", None) or []).strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", ident):
+        await update.effective_message.reply_text("Utilisation : /reprendre suivi de la référence vidéo obtenue avec /videotheque mots-clés. Renvoie l'original sans analyse ni publication.")
+        return
+    from actions_videotheque import encoder
+    await _soumettre_action_video(update, encoder("reprendre", id=ident))
+
+
+async def youtube_video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Prépare puis confirme explicitement une publication de l'original du PC."""
+    if not await verifier(update) or not est_chat_proprietaire(update.effective_chat.id):
+        return
+    from actions_videotheque import encoder, preparer_confirmation, confirmer
+    args = getattr(context, "args", None) or []
+    msg = update.effective_message
+    if args and args[0].lower() == "annuler":
+        context.user_data.pop("youtube_confirmation", None)
+        await msg.reply_text("Préparation YouTube annulée. Une tâche déjà confirmée et envoyée au PC ne peut pas être annulée ici.")
+        return
+    if args and args[0].lower() == "confirmer":
+        try:
+            data = confirmer(context, update.effective_chat.id, args[1] if len(args) == 2 else "")
+        except ValueError as e:
+            await msg.reply_text(str(e))
+            return
+        await _soumettre_action_video(update, encoder("youtube", **data))
+        return
+    # Syntaxe explicite : aucune décision éditoriale ou de confidentialité par le LLM.
+    champs = " ".join(args).split("|", 6)
+    if len(champs) != 7:
+        await msg.reply_text("Préparer : /youtubevideo REFERENCE_VIDEO | private ou unlisted ou public | enfants:oui ou enfants:non | ia:oui ou ia:non | droits:oui | titre | description\nPuis confirmer le récapitulatif. Pour importer une vidéo existante : répondre à la vidéo avec /videotheque. Aucun achat ni appel IA.")
+        return
+    ident, visibilite, enfants, ia, droits, titre, description = [c.strip() for c in champs]
+    if (not re.fullmatch(r"[0-9a-f]{64}", ident) or visibilite not in ("private", "unlisted", "public")
+            or enfants not in ("enfants:oui", "enfants:non") or ia not in ("ia:oui", "ia:non")
+            or droits != "droits:oui" or not 1 <= len(titre) <= 100 or len(description) > 5000):
+        await msg.reply_text("Paramètres invalides. Précise la référence, la visibilité, le public enfants, le contenu synthétique réaliste, tes droits de publication et un titre de 1 à 100 caractères.")
+        return
+    data = dict(id=ident, visibilite=visibilite, enfants=enfants == "enfants:oui",
+                synthetique=ia == "ia:oui", titre=titre, description=description)
+    code = preparer_confirmation(context, update.effective_chat.id, data)
+    await msg.reply_text(f"Publication YouTube à confirmer sous 10 minutes.\nVidéo : {ident}\nVisibilité : {visibilite}\n{enfants} ; contenu synthétique réaliste : {ia}\nTitre : {titre}\nDescription : {description}\nTu confirmes disposer des droits nécessaires.\nPour envoyer cet original sans nouveau montage : /youtubevideo confirmer {code}\nSinon : /youtubevideo annuler")
+
+
 async def handle_video_bibliotheque(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Ne transmet que les références Telegram à la file privée, jamais les octets ni le token."""
     if not await verifier(update):
@@ -7429,31 +7494,44 @@ async def handle_video_bibliotheque(update: Update, context: ContextTypes.DEFAUL
     if not est_chat_proprietaire(update.effective_chat.id):
         return
     msg = update.effective_message
-    media = getattr(msg, "video", None) or getattr(msg, "document", None)
+    source = msg
+    media = (getattr(source, "video", None) or getattr(source, "animation", None)
+             or getattr(source, "video_note", None) or getattr(source, "document", None))
     if media is None:
+        source = getattr(msg, "reply_to_message", None)
+        if source is not None:
+            media = (getattr(source, "video", None) or getattr(source, "animation", None)
+                     or getattr(source, "video_note", None) or getattr(source, "document", None))
+    if media is None:
+        await msg.reply_text("Réponds au message contenant une vidéo avec /videotheque pour l'envoyer au PC.")
         return
+    if getattr(source, "document", None) is media:
+        nom = str(getattr(media, "file_name", "") or "").lower()
+        mime = str(getattr(media, "mime_type", "") or "")
+        if not (mime.startswith("video/") or nom.endswith((".mp4", ".mov", ".mkv", ".webm", ".avi"))):
+            await msg.reply_text("Cette pièce jointe n'est pas reconnue comme une vidéo. Aucun import lancé.")
+            return
     if int(getattr(media, "file_size", 0) or 0) > 20_000_000:
         await msg.reply_text("Vidéothèque : limite de réception 20 Mo. Envoie une version plus légère.")
+        return
+    if not secret("VIDEO_QUEUE_URL", "").strip() or not secret("VIDEO_QUEUE_TOKEN", "").strip():
+        await msg.reply_text("Transfert PC non configuré : VIDEO_QUEUE_URL et VIDEO_QUEUE_TOKEN requis. Vidéo non sauvegardée sur le PC ; aucun traitement local lancé.")
         return
     from videotheque import encoder, traiter_distant
     from anti_repetition import VIDEOS_TELEGRAM
     try:
-        demande = encoder(media.file_id, media.file_unique_id, getattr(msg, "caption", "") or "")
+        demande = encoder(media.file_id, media.file_unique_id, getattr(source, "caption", "") or "")
         cle = media.file_unique_id
         if not VIDEOS_TELEGRAM.reserver(update.effective_chat.id, "bibliotheque", cle):
-            return
+            return  # Pas de seconde tâche ni seconde réponse pour un doublon récent.
         try:
-            if secret("VIDEO_QUEUE_URL", "").strip() and os.environ.get("VIDEO_EXECUTION_LOCALE") != "oui":
-                import liaison_video
-                for nom in ("VIDEO_QUEUE_URL", "VIDEO_QUEUE_TOKEN"):
-                    os.environ[nom] = secret(nom, "").strip()
-                job = await asyncio.to_thread(liaison_video.soumettre, demande)
-                texte = (f"Vidéo mise en attente pour la vidéothèque du PC : {job['id']}. "
-                         "Elle sera récupérée lorsque le worker sera disponible, si Telegram permet encore le téléchargement. "
-                         "Aucune extraction encore confirmée. Résultat consultable avec /videotheque " + job['id'])
-            else:
-                rapport = await asyncio.to_thread(traiter_distant, demande, TELEGRAM_TOKEN)
-                texte = "Vidéothèque locale : " + str(rapport.get("statut")) + "\n" + json.dumps(rapport.get("etapes", {}), ensure_ascii=False)
+            import liaison_video
+            for nom in ("VIDEO_QUEUE_URL", "VIDEO_QUEUE_TOKEN"):
+                os.environ[nom] = secret(nom, "").strip()
+            job = await asyncio.to_thread(liaison_video.soumettre, demande)
+            texte = (f"Vidéo mise en attente pour la vidéothèque du PC : {job['id']}. "
+                     "Elle sera récupérée lorsque le worker sera disponible, si Telegram permet encore le téléchargement. "
+                     "Aucune sauvegarde PC encore confirmée. Résultat consultable avec /videotheque " + job['id'])
         finally:
             VIDEOS_TELEGRAM.terminer(update.effective_chat.id, "bibliotheque", cle)
         await msg.reply_text(texte)
@@ -7468,6 +7546,14 @@ async def videotheque_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not est_chat_proprietaire(update.effective_chat.id):
         return
     requete = " ".join(getattr(context, "args", None) or []).strip()
+    source = getattr(update.effective_message, "reply_to_message", None)
+    if source is not None and not requete:
+        await handle_video_bibliotheque(update, context)
+        return
+    if not re.fullmatch(r"[0-9a-f]{32}", requete) and secret("VIDEO_QUEUE_URL", "").strip():
+        from actions_videotheque import encoder
+        await _soumettre_action_video(update, encoder("rechercher", requete=requete))
+        return
     if re.fullmatch(r"[0-9a-f]{32}", requete) and secret("VIDEO_QUEUE_URL", "").strip():
         import liaison_video
         for nom in ("VIDEO_QUEUE_URL", "VIDEO_QUEUE_TOKEN"):
@@ -7677,7 +7763,9 @@ def construire_application():
     ):
         app.add_handler(CommandHandler(nom, fonction))
     app.add_handler(CommandHandler("videotheque", videotheque_cmd))
-    app.add_handler(MessageHandler(filters.VIDEO, handle_video_bibliotheque))
+    app.add_handler(CommandHandler("reprendre", reprendre_video_cmd))
+    app.add_handler(CommandHandler("youtubevideo", youtube_video_cmd))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.ANIMATION, handle_video_bibliotheque))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     if hasattr(filters, "VIDEO_NOTE"):
