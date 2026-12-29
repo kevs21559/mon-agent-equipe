@@ -1453,11 +1453,20 @@ def executer_crew_avec_memoire(
 def creer_tache_avec_guardrail(task_cls, guardrail_fn=None, max_retries: int = 1, **kwargs):
     """Instancie une Task CrewAI avec guardrail (et reste compatible si la version CrewAI ne supporte pas le paramètre)."""
     if guardrail_fn is not None:
+        # CrewAI contrôle strictement l'annotation de retour et le nombre
+        # d'arguments. Nos validateurs renvoient bien (bool, texte), mais leurs
+        # annotations spécialisées (ou différées en chaînes) sont refusées par
+        # certaines versions. Une façade sans annotation, à UN argument,
+        # conserve la validation et ses options par défaut sans la contourner.
+        # Ne pas utiliser functools.wraps : inspect.signature suivrait __wrapped__.
+        def guardrail_compatible(resultat):
+            return guardrail_fn(resultat)
+
         try:
-            return task_cls(guardrail=guardrail_fn, guardrail_max_retries=max_retries, **kwargs)
+            return task_cls(guardrail=guardrail_compatible, guardrail_max_retries=max_retries, **kwargs)
         except TypeError:
             try:
-                return task_cls(guardrail=guardrail_fn, **kwargs)
+                return task_cls(guardrail=guardrail_compatible, **kwargs)
             except TypeError:
                 pass
     return task_cls(**kwargs)
