@@ -11,7 +11,7 @@ PREFIXE = 'MEDIATHEQUE_ACTION_V1:'
 
 
 def encoder(action, **data):
-    if action not in ('rechercher', 'reprendre', 'youtube'):
+    if action not in ('rechercher', 'reprendre', 'youtube', 'obscura'):
         raise ValueError('Action inconnue')
     return PREFIXE + json.dumps(dict(data, action=action), ensure_ascii=True)
 
@@ -105,6 +105,9 @@ def executer(demande, app):
     from videotheque import rechercher
     data = json.loads(demande[len(PREFIXE):])
     action = data['action']
+    if action == 'obscura':
+        from obscura_outil import lire_page
+        return lire_page(data.get('url', ''))
     if action == 'rechercher':
         trouves = rechercher(str(data.get('requete', ''))[:500])
         return json.dumps([{'id': t['id'], 'statut': t['statut'],
