@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Programme 30 Jours : Énergie & Sérénité (35-50 ans)</title>
+    <style>
+        :root {
+            --primary: #2b6cb0;
+            --secondary: #319795;
+            --accent: #ed8936;
+            --dark: #2d3748;
+            --light: #f7fafc;
+            --white: #ffffff;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            color: var(--dark);
+            background-color: var(--light);
+            margin: 0;
+            padding: 0;
+            line-height: 1.6;
+        }
+        header {
+            background: linear-gradient(135deg, var(--primary), var(--secondary));
+            color: var(--white);
+            text-align: center;
+            padding: 4rem 1rem;
+        }
+        header h1 {
+            font-size: 2.2rem;
+            margin-bottom: 1rem;
+        }
+        header p {
+            font-size: 1.1rem;
+            max-width: 600px;
+            margin: 0 auto;
+            opacity: 0.9;
+        }
+        .container {
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 2rem 1rem;
+        }
+        .card {
+            background: var(--white);
+            border-radius: 8px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.05);
+            padding: 2rem;
+            margin-bottom: 2rem;
+        }
+        h2 {
+            color: var(--primary);
+            font-size: 1.5rem;
+            margin-top: 0;
+        }
+        ul {
+            padding-left: 1.2rem;
+        }
+        li {
+            margin-bottom: 0.8rem;
+        }
+        .price-box {
+            text-align: center;
+            background: #fffaf0;
+            border: 2px solid var(--accent);
+            border-radius: 8px;
+            padding: 2rem;
+            margin: 2rem 0;
+        }
+        .price {
+            font-size: 2.5rem;
+            font-weight: bold;
+            color: var(--accent);
+        }
+        .btn {
+            display: inline-block;
+            background: var(--accent);
+            color: var(--white);
+            padding: 0.9rem 2rem;
+            font-size: 1.1rem;
+            font-weight: bold;
+            text-decoration: none;
+            border-radius: 4px;
+            margin-top: 1rem;
+            transition: background 0.2s;
+        }
+        .btn:hover {
+            background: #dd6b20;
+        }
+        .payment-methods {
+            display: flex;
+            justify-content: center;
+            gap: 1rem;
+            flex-wrap: wrap;
+            margin-top: 1.5rem;
+            font-size: 0.9rem;
+            color: #718096;
+        }
+        .payment-badge {
+            background: #edf2f7;
+            padding: 0.4rem 0.8rem;
+            border-radius: 4px;
+        }
+        footer {
+            text-align: center;
+            padding: 2rem;
+            font-size: 0.85rem;
+            color: #718096;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>Retrouvez votre énergie et apaisez votre esprit en 30 jours</h1>
+        <p>Un programme simple, naturel et adapté au rythme des 35-50 ans, sans régime restrictif ni bouleversement impossible.</p>
+    </header>
+
+    <div class="container">
+        <div class="card">
+            <h2>À qui s'adresse ce programme ?</h2>
+            <p>Entre 35 et 50 ans, le corps change, le rythme professionnel s'accélère et la charge mentale pèse lourd. Si vous ressentez :</p>
+            <ul>
+                <li>Une fatigue chronique au réveil ou en milieu de journée</li>
+                <li>Des tensions accumulées et un sommeil moins récupérateur</li>
+                <li>Une digestion lourde ou des envies de sucre inexpliquées</li>
+                <li>Le besoin de retrouver des repères alimentaires simples et durables</li>
+            </ul>
+            <p>Ce programme de 30 jours a été conçu exactement pour vous, sans promesses magiques mais avec des actions concrètes et progressives.</p>
+        </div>
+
+        <div class="card">
+            <h2>Ce que vous allez découvrir à l'intérieur</h2>
+            <ul>
+                <li><strong>Semaine 1 : Le reset digestif et énergétique.</strong> Rééquilibrer ses assiettes sans se priver pour éliminer les ballonnements et retrouver du tonus.</li>
+                <li><strong>Semaine 2 : Apaiser le système nerveux.</strong> Des micro-routines anti-stress de 5 minutes à intégrer dans une journée chargée.</li>
+                <li><strong>Semaine 3 : Un sommeil profond.</strong> Les clés nutritionnelles et comportementales pour faciliter l'endormissement et un repos de qualité.</li>
+                <li><strong>Semaine 4 : Autonomie et pérennité.</strong> Consolider vos nouvelles habitudes pour qu'elles deviennent naturelles sur le long terme.</li>
+            </ul>
+        </div>
+
+        <div class="price-box">
+            <h2>Accès immédiat au programme complet</h2>
+            <p>Guide au format PDF + Fiches pratiques imprimables + Audio de relaxation guidée</p>
+            <div class="price">29 € <span style="font-size: 1rem; font-weight: normal; color: var(--dark);">(ou équivalent Mobile Money)</span></div>
+            
+            <a href="#paiement" class="btn" onclick="alert('Redirection vers le système de paiement sécurisé...')">Je commande mon programme</a>
+
+            <div class="payment-methods">
+                <span class="payment-badge">Carte Bancaire (Stripe)</span>
+                <span class="payment-badge">PayPal</span>
+                <span class="payment-badge">MVola</span>
+                <span class="payment-badge">Orange Money</span>
+                <span class="payment-badge">Airtel Money</span>
+            </div>
+        </div>
+
+        <div class="card">
+            <h2>Questions fréquentes</h2>
+            <p><strong>Est-ce adapté si j'ai un emploi du temps très chargé ?</strong><br>Oui, tout à fait. Les conseils demandent moins de 10 à 15 minutes par jour et s'intègrent facilement dans une vie de famille et professionnelle active.</p>
+            <p><strong>Comment reçois-je le programme ?</strong><br>Dès la validation de votre paiement, vous recevez un lien de téléchargement direct par email pour accéder à l'ensemble du contenu (PDF et audios).</p>
+            <p><strong>Quels sont les moyens de paiement acceptés ?</strong><br>Vous pouvez régler par carte bancaire ou PayPal en toute sécurité, ainsi que par Mobile Money (MVola, Orange Money, Airtel Money) pour un accès simplifié.</p>
+        </div>
+    </div>
+
+    <footer>
+        <p>&copy; 2025 Programme 30 Jours. Tous droits réservés. <br>Garantie satisfait ou remboursé sous 14 jours.</p>
+    </footer>
+</body>
+</html>
